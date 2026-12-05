@@ -23,8 +23,9 @@ Status: **work in progress.** Base + sidecar is bit-identical to the merged mode
 | 0001 | `llama : load sidecar GGUF files, add a QSA indexer sidecar (--qsa-indexer)` — generic sidecar GGUF loading (`llama_model_params::sidecar_paths`), the `--qsa-indexer` / `LLAMA_ARG_QSA_INDEXER` option, and load-time validation |
 | 0002 | `model : Qwen Sparse Attention (QSA) for qwen35` — QSA path for qwen35, sharing helpers factored out of qwen4exp; qwen4exp builds the same graph as before |
 | 0003 | `convert, docs, tests : QSA indexer sidecar` — `convert_qsa_indexer_to_gguf.py`, `scripts/qsa-strip-indexer.py`, `docs/qsa-sidecar.md`, `tests/test-qsa-sidecar` |
+| 0004 | `llama-bench : support --qsa-indexer sidecar option` — `--qsa-indexer` / `LLAMA_ARG_QSA_INDEXER` support in `llama-bench` (supports sweeping dense vs QSA in one run) |
 
-28 files changed, +1992 / −341.
+29 files changed, +2025 / −342.
 
 ## Build
 
@@ -67,7 +68,7 @@ The sidecar format, the load-time checks, the computation and the limitations ar
 
 - The MTP (NextN) layer attends densely.
 - In requests with image, video or other embedding input, tokens from the first embedding input onward attend densely.
-- `llama-bench` does not accept `--qsa-indexer`. Benchmark a merged GGUF instead; it computes the same thing bit for bit.
+- `llama-quantize` does not accept sidecars by design (the indexer is always F32 and never quantized).
 - The indexer key cache is always F32: 16 KiB per cell, 256 MiB at 16k.
 - **Speed:** QSA only skips unselected blocks when the backend's flash attention gathers just the finite cells of a sparse mask (e.g. CUDA on Turing and newer at long context). On Volta (V100) the selection is applied as a mask over the whole context, so QSA is a few percent slower than dense.
 

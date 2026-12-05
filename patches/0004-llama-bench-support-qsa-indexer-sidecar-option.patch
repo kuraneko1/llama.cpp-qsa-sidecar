@@ -1,0 +1,158 @@
+From b59f175ddac0020ec74bd78b89b4fb23523f11d3 Mon Sep 17 00:00:00 2001
+From: kuraneko1 <98832587+kuraneko1@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 03:36:49 +0900
+Subject: [PATCH 4/4] llama-bench : support --qsa-indexer sidecar option
+
+---
+ docs/qsa-sidecar.md               |  6 +++---
+ tools/llama-bench/llama-bench.cpp | 34 ++++++++++++++++++++++++++++++-
+ 2 files changed, 36 insertions(+), 4 deletions(-)
+
+diff --git a/docs/qsa-sidecar.md b/docs/qsa-sidecar.md
+index ebe705dd3..124cc101d 100644
+--- a/docs/qsa-sidecar.md
++++ b/docs/qsa-sidecar.md
+@@ -110,15 +110,15 @@ allocated in addition to the attention cache. Only existing ggml operations are
+   rejected draft tokens are rolled back exactly, but as with dense attention the verification batches change the
+   rounding of the logits, so a greedy completion can differ from the non-speculative one where two tokens are
+   close. The block selection is discrete, which can turn such rounding differences into larger logit differences.
+-- `llama-bench` has its own arguments and takes no `--qsa-indexer`: benchmark a merged file, it computes the same.
++- `llama-bench` accepts `--qsa-indexer FNAME` (and `LLAMA_ARG_QSA_INDEXER`). Pass `--qsa-indexer "",qsa-indexer-v2.gguf` to compare dense and QSA in one run.
+ - Speed: attention reads only the selected cells where the backend's flash attention gathers the finite cells of
+   a sparse mask (CUDA on Turing and newer for long contexts, among others). Elsewhere, e.g. CUDA on Volta, the
+   selection is applied as a mask over the whole context, so QSA saves no attention time and the indexer makes
+   token generation a few percent slower than dense.
+ - Partial removal of a sequence follows the rules of hybrid models (the recurrent layers need a checkpoint),
+   QSA adds no restriction.
+-- `llama-quantize` does not take sidecars: quantize the dense model, then add the sidecar. The indexer is never
+-  quantized.
++- `llama-quantize` does not take sidecars by design: the indexer is always kept in F32 and is never quantized.
++  Quantize the dense base model first, then pass `--qsa-indexer` at inference time.
+ 
+ ## Testing
+ 
+diff --git a/tools/llama-bench/llama-bench.cpp b/tools/llama-bench/llama-bench.cpp
+index 981599de0..61de79fbf 100644
+--- a/tools/llama-bench/llama-bench.cpp
++++ b/tools/llama-bench/llama-bench.cpp
+@@ -334,6 +334,7 @@ static std::vector<int> parse_int_range(const std::string & s, bool allow_negati
+ 
+ struct cmd_params {
+     std::vector<std::string>         model;
++    std::vector<std::string>         qsa_indexer;
+     std::vector<std::string>         hf_repo;
+     std::vector<std::string>         hf_file;
+     std::string                      hf_token;
+@@ -380,6 +381,7 @@ struct cmd_params {
+ 
+ static const cmd_params cmd_params_defaults = {
+     /* model                */ { "models/7B/ggml-model-q4_0.gguf" },
++    /* qsa_indexer          */ { "" },
+     /* hf_repo              */ {},
+     /* hf_file              */ {},
+     /* hf_token             */ "",
+@@ -448,6 +450,8 @@ static void print_usage(int /* argc */, char ** argv) {
+     printf("\n");
+     printf("test parameters:\n");
+     printf("  -m, --model <filename>                            (default: %s)\n", join(cmd_params_defaults.model, ",").c_str());
++    printf("  --qsa-indexer <filename>                          sidecar GGUF holding a QSA indexer; use \"\" for dense\n");
++    printf("                                                    (default: LLAMA_ARG_QSA_INDEXER or unused)\n");
+     printf("  -hf, -hfr, --hf-repo <user>/<model>[:quant]       Hugging Face model repository; quant is optional, case-insensitive\n");
+     printf("                                                    default to Q4_K_M, or falls back to the first file in the repo if Q4_K_M doesn't exist.\n");
+     printf("                                                    example: ggml-org/GLM-4.7-Flash-GGUF:Q4_K_M\n");
+@@ -535,6 +539,13 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
+                 }
+                 auto p = string_split<std::string>(argv[i], split_delim);
+                 params.model.insert(params.model.end(), p.begin(), p.end());
++            } else if (arg == "--qsa-indexer") {
++                if (++i >= argc) {
++                    invalid_param = true;
++                    break;
++                }
++                auto p = string_split<std::string>(argv[i], split_delim);
++                params.qsa_indexer.insert(params.qsa_indexer.end(), p.begin(), p.end());
+             } else if (arg == "-hf" || arg == "-hfr" || arg == "--hf-repo") {
+                 if (++i >= argc) {
+                     invalid_param = true;
+@@ -1088,6 +1099,14 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
+     if (params.model.empty()) {
+         params.model = cmd_params_defaults.model;
+     }
++    if (params.qsa_indexer.empty()) {
++        if (const char * env_qsa = std::getenv("LLAMA_ARG_QSA_INDEXER"); env_qsa != nullptr && env_qsa[0] != '\0') {
++            auto p = string_split<std::string>(env_qsa, split_delim);
++            params.qsa_indexer.insert(params.qsa_indexer.end(), p.begin(), p.end());
++        } else {
++            params.qsa_indexer = cmd_params_defaults.qsa_indexer;
++        }
++    }
+     if (params.n_prompt.empty()) {
+         params.n_prompt = cmd_params_defaults.n_prompt;
+     }
+@@ -1181,6 +1200,7 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
+ 
+ struct cmd_params_instance {
+     std::string        model;
++    std::string        qsa_indexer;
+     int                n_prompt;
+     int                n_gen;
+     int                n_depth;
+@@ -1225,6 +1245,13 @@ struct cmd_params_instance {
+         mparams.no_host       = no_host;
+         mparams.use_extra_bufts = repack;
+ 
++        if (!qsa_indexer.empty()) {
++            static const char * sidecar_ptrs[2];
++            sidecar_ptrs[0] = qsa_indexer.c_str();
++            sidecar_ptrs[1] = nullptr;
++            mparams.sidecar_paths = sidecar_ptrs;
++        }
++
+         if (n_cpu_moe <= 0) {
+             if (tensor_buft_overrides.empty()) {
+                 mparams.tensor_buft_overrides = nullptr;
+@@ -1265,7 +1292,8 @@ struct cmd_params_instance {
+     }
+ 
+     bool equal_mparams(const cmd_params_instance & other) const {
+-        return model == other.model && n_gpu_layers == other.n_gpu_layers && n_cpu_moe == other.n_cpu_moe &&
++        return model == other.model && qsa_indexer == other.qsa_indexer &&
++               n_gpu_layers == other.n_gpu_layers && n_cpu_moe == other.n_cpu_moe &&
+                split_mode == other.split_mode &&
+                main_gpu == other.main_gpu && tensor_split == other.tensor_split &&
+                load_mode == other.load_mode && lazy_mode == other.lazy_mode &&
+@@ -1297,6 +1325,7 @@ static std::vector<cmd_params_instance> get_cmd_params_instances(const cmd_param
+     // this ordering minimizes the number of times that each model needs to be reloaded
+     // clang-format off
+     for (const auto & m : params.model)
++    for (const auto & qi : params.qsa_indexer)
+     for (const auto & fpt : params.fit_params_target)
+     for (const auto & fpc : params.fit_params_min_ctx)
+     for (const auto & nl : params.n_gpu_layers)
+@@ -1329,6 +1358,7 @@ static std::vector<cmd_params_instance> get_cmd_params_instances(const cmd_param
+             }
+             cmd_params_instance instance = {
+                 /* .model                 = */ m,
++                /* .qsa_indexer           = */ qi,
+                 /* .n_prompt              = */ n_prompt,
+                 /* .n_gen                 = */ 0,
+                 /* .n_depth               = */ nd,
+@@ -1367,6 +1397,7 @@ static std::vector<cmd_params_instance> get_cmd_params_instances(const cmd_param
+             }
+             cmd_params_instance instance = {
+                 /* .model                 = */ m,
++                /* .qsa_indexer           = */ qi,
+                 /* .n_prompt              = */ 0,
+                 /* .n_gen                 = */ n_gen,
+                 /* .n_depth               = */ nd,
+@@ -1405,6 +1436,7 @@ static std::vector<cmd_params_instance> get_cmd_params_instances(const cmd_param
+             }
+             cmd_params_instance instance = {
+                 /* .model                 = */ m,
++                /* .qsa_indexer           = */ qi,
+                 /* .n_prompt              = */ n_pg.first,
+                 /* .n_gen                 = */ n_pg.second,
+                 /* .n_depth               = */ nd,
+-- 
+2.43.0
+
