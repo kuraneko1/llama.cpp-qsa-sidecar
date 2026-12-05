@@ -1,4 +1,4 @@
-# llama.cpp QSA indexer sidecar patches
+# llama.cpp QSA & DFly2 sidecar patches
 
 Patches for [llama.cpp](https://github.com/ggml-org/llama.cpp) tag `b13004` (commit `a105b1924`). With them, any Qwen3.8-27B GGUF can run QSA (Qwen Sparse Attention): the QSA indexer comes from a separate small GGUF file (the sidecar). A merged QSA model is no longer required.
 
@@ -6,7 +6,7 @@ Patches for [llama.cpp](https://github.com/ggml-org/llama.cpp) tag `b13004` (com
 llama-server -m Qwen3.8-27B-UD-Q4_K_M.gguf --qsa-indexer qsa-indexer-v2.gguf
 ```
 
-Status: **work in progress.** Base + sidecar is bit-identical to the merged model. Speed and some checks are still open; see the [issues](../../issues).
+Status: **QSA indexer + DFly2 drafter sidecars verified on V100 32 GB (all-7-arch CUDA 12.9 build `sm_70`–`120a` passes).** Remaining performance tuning (Turing+ benchmarks, multi-token verify `kv_rows`) is tracked in [issues](../../issues).
 
 ---
 
@@ -74,7 +74,7 @@ The sidecar format, the load-time checks, the computation and the limitations ar
 - In requests with image, video or other embedding input, tokens from the first embedding input onward attend densely.
 - `llama-quantize` does not accept sidecars by design (the indexer is always F32 and never quantized).
 - The indexer key cache is always F32: 16 KiB per cell, 256 MiB at 16k.
-- **Speed:** QSA only skips unselected blocks when the backend's flash attention gathers just the finite cells of a sparse mask (e.g. CUDA on Turing and newer at long context). On Volta (V100) the selection is applied as a mask over the whole context, so QSA is a few percent slower than dense.
+- **Speed:** Single-token QSA decode uses `ggml_flash_attn_ext_rows` (`kv_rows`, patch 0005) on all CUDA generations including Volta (+4.5% at 32k, +22.7% at 64k vs dense on V100). Multi-token verify still uses the full-context QSA mask; multi-token `kv_rows` and Turing+ benchmarks are tracked in #1.
 
 ## Verification summary
 
