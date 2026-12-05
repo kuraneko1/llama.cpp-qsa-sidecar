@@ -76,18 +76,18 @@ Details are in [VERIFICATION.md](VERIFICATION.md).
 | Item | Result |
 |---|---|
 | Stripped base + sidecar vs merged QSA, real weights, 4 prompts | **Pass**: logits at every position bit-identical, greedy 64 tokens identical, selected block sets identical |
-| Selection semantics vs the PyTorch reference | **Pass**: Jaccard ≥ 0.992 against the reference selection computed from our own inputs |
+| Selection semantics vs PyTorch reference & batch invariance | **Pass**: Jaccard ≥ 0.992 vs reference; V100 real-weight 1-tok vs verify-batch self-consistency 3056/3056 (mean J 0.994–0.995, 100% swaps within 2× score noise) |
 | Rollback under MTP + QSA | **Pass**: bit-exact on both the checkpoint path and the RS path |
 | Load errors: merged + sidecar, target mismatches, wrong shape, non-adapter file, missing file | **Pass** |
-| qwen4exp unchanged | **Pass**: every node of the graph identical before and after |
-| test-backend-ops (builtin) | **Pass**: 3288/3288, sparse FA 50/50, mulmat-f32 322/322 |
+| qwen4exp / dense qwen35 / qwen35moe unchanged | **Pass**: every node of the graph identical before and after |
+| test-backend-ops (builtin + realistic QSA inputs) | **Pass**: 3288/3288 builtin, sparse FA 50/50, mulmat-f32 322/322, `qsa_ops_check` FA/TOP_K/CPY all pass |
 | ctest (CPU) | 68/71; the 3 failures are environmental (missing git-lfs or torch) |
-| KL / PPL vs dense at 16k | KLD 0.044 (exact base), 0.022 (another revision) |
-| KL / PPL vs dense at 32k | Another revision only: KLD 0.0054, PPL ratio 1.001 |
-| All-generation build (sm_70–120a) | **Not done**: only sm_70 and sm_89 builds confirmed |
-| Speed | V100 only: QSA is 6–9% slower than dense (see above) |
+| KL / PPL vs dense at 16k / 32k | 16k: KLD 0.0445 (exact base), 0.0216 (`1bce504d`); 32k: KLD 0.0054, PPL ratio 1.001 (`1bce504d`); recall grid & exact-base 32k tracked in #9 |
+| All-generation build (`sm_70`–`120a`) | **In progress** (#2): `sm_70` and `sm_89` confirmed; 7-arch full build pending |
+| Speed | V100 profiled (#1): QSA is 6–9% slower than dense (Volta lacks sparse-gather FA; +3.25 ms/tok indexer at 32k); Turing+ bench & universal speedups tracked in #1 |
 
 ## License and references
 
+- License: [MIT](LICENSE)
 - Upstream: [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp) (MIT)
 - QSA reference implementation: [higa2515/Qwen3.8-27B-QSA-BF16](https://huggingface.co/higa2515/Qwen3.8-27B-QSA-BF16) (`indexer.py`, `modeling_qsa.py`)
