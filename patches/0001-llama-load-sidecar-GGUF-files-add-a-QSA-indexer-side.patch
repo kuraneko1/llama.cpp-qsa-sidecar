@@ -1,0 +1,477 @@
+From 3c5506886fab6bd9295fa66a57a15c131a2c56ae Mon Sep 17 00:00:00 2001
+From: kuraneko1 <98832587+kuraneko1@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 17:35:05 +0900
+Subject: [PATCH 1/3] llama : load sidecar GGUF files, add a QSA indexer
+ sidecar (--qsa-indexer)
+
+A sidecar is an adapter GGUF that adds tensors and a few metadata keys to a
+model without rewriting the model file. llama_model_params gets a
+NULL-terminated list of sidecar paths. The loader opens each one like an
+extra split: its tensors join weights_map with their own source file, so
+mmap, layer split and partial offload place them like the model's own
+tensors.
+
+Sidecars never replace a tensor. Every adapter.type has its own handler
+that checks the file against the model and sets only a whitelisted set of
+keys. The first type is "qsa_indexer": the indexer of Qwen Sparse
+Attention. It checks the target architecture, embedding length and trunk
+layer count, requires exactly the F32 indexer tensors of the listed
+layers with the right shapes, and sets
+{arch}.attention.indexer.{head_count,key_length,top_k} plus
+{arch}.attention.compress_ratios sized to the block count of the model
+(with or without the NextN block).
+
+--qsa-indexer FNAME (LLAMA_ARG_QSA_INDEXER) passes one to the main model.
+Separate draft models never get it.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ common/arg.cpp              |   8 ++
+ common/common.cpp           |   6 +
+ common/common.h             |   3 +
+ common/speculative.cpp      |   1 +
+ include/llama.h             |   5 +
+ src/CMakeLists.txt          |   1 +
+ src/llama-model-loader.cpp  |  13 +-
+ src/llama-model-loader.h    |   6 +-
+ src/llama-model-sidecar.cpp | 234 ++++++++++++++++++++++++++++++++++++
+ src/llama-model.cpp         |   1 +
+ src/llama-quant.cpp         |   3 +-
+ src/llama.cpp               |   3 +-
+ tools/imatrix/imatrix.cpp   |   1 +
+ 13 files changed, 281 insertions(+), 4 deletions(-)
+ create mode 100644 src/llama-model-sidecar.cpp
+
+diff --git a/common/arg.cpp b/common/arg.cpp
+index 7b9db4263..3897e2a06 100644
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -2939,6 +2939,14 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+             params.check_tensors = true;
+         }
+     ));
++    add_opt(common_arg(
++        {"--qsa-indexer"}, "FNAME",
++        "sidecar GGUF holding a QSA indexer (adapter.type = qsa_indexer): runs Qwen Sparse Attention on a model\n"
++        "without an embedded indexer, see docs/qsa-sidecar.md",
++        [](common_params & params, const std::string & value) {
++            params.qsa_indexer = value;
++        }
++    ).set_env("LLAMA_ARG_QSA_INDEXER"));
+     add_opt(common_arg(
+         {"--override-kv"}, "KEY=TYPE:VALUE,...",
+         "advanced option to override model metadata by key. to specify multiple overrides, either use comma-separated values.\n"
+diff --git a/common/common.cpp b/common/common.cpp
+index 9ea6b51ee..7b6d4e5e1 100644
+--- a/common/common.cpp
++++ b/common/common.cpp
+@@ -1721,6 +1721,12 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
+         mparams.tensor_buft_overrides = params.tensor_buft_overrides.data();
+     }
+ 
++    params.sidecar_ptrs.clear();
++    if (!params.qsa_indexer.empty()) {
++        params.sidecar_ptrs = { params.qsa_indexer.c_str(), nullptr };
++        mparams.sidecar_paths = params.sidecar_ptrs.data();
++    }
++
+     mparams.progress_callback           = params.load_progress_callback;
+     mparams.progress_callback_user_data = params.load_progress_callback_user_data;
+     mparams.no_alloc                    = params.no_alloc;
+diff --git a/common/common.h b/common/common.h
+index e5f4fb2af..59d8b0f7b 100644
+--- a/common/common.h
++++ b/common/common.h
+@@ -555,6 +555,9 @@ struct common_params {
+     std::vector<llama_model_kv_override> kv_overrides;
+     std::vector<llama_model_tensor_buft_override> tensor_buft_overrides;
+ 
++    std::string qsa_indexer; // sidecar GGUF with a QSA indexer for the main model
++    std::vector<const char *> sidecar_ptrs; // storage for llama_model_params::sidecar_paths
++
+     bool lora_init_without_apply = false; // only load lora to memory, but do not apply it to ctx (user can manually apply lora later using llama_adapter_lora_apply)
+     std::vector<common_adapter_lora_info> lora_adapters; // lora adapter path with user defined scale
+ 
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index db54aef53..cd1596e0d 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -3169,6 +3169,7 @@ common_params common_base_params_to_speculative(const common_params & params) {
+             result.devices           = params_spec.devices;
+         }
+         result.model                 = params_spec.mparams;
++        result.qsa_indexer.clear(); // the sidecar belongs to the target, a separate draft model takes none
+         result.n_gpu_layers          = params_spec.n_gpu_layers;
+         result.tensor_buft_overrides = params_spec.tensor_buft_overrides;
+ 
+diff --git a/include/llama.h b/include/llama.h
+index 9cc17a82b..e20ec9732 100644
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -358,6 +358,11 @@ extern "C" {
+         // override key-value pairs of the model meta data
+         const struct llama_model_kv_override * kv_overrides;
+ 
++        // NULL-terminated list of sidecar GGUF files (NULL for none). A sidecar adds tensors to the model, and
++        // the few metadata keys that go with them, without rewriting the model file. Only known adapter types
++        // are accepted: "qsa_indexer" (see docs/qsa-sidecar.md). The paths are only read while loading.
++        const char * const * sidecar_paths;
++
+         // Keep the booleans together to avoid misalignment during copy-by-value.
+         bool vocab_only;      // only load the vocabulary, no weights
+         bool check_tensors;   // validate model tensor data
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 426c48741..fae70ebe4 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -36,6 +36,7 @@ set(LLAMA_CORE_SOURCES
+     llama-mmap.cpp
+     llama-model-loader.cpp
+     llama-model-saver.cpp
++    llama-model-sidecar.cpp
+     llama-model.cpp
+     llama-quant.cpp
+     llama-sampler.cpp
+diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
+index ca75d5830..27d5ce492 100644
+--- a/src/llama-model-loader.cpp
++++ b/src/llama-model-loader.cpp
+@@ -546,7 +546,8 @@ llama_model_loader::llama_model_loader(
+         bool no_alloc,
+         bool load_mtp,
+         const llama_model_kv_override * param_overrides_p,
+-        const llama_model_tensor_buft_override * param_tensor_buft_overrides_p)
++        const llama_model_tensor_buft_override * param_tensor_buft_overrides_p,
++        const char * const * sidecar_paths)
+         : metadata(meta), set_tensor_data(set_tensor_data), set_tensor_data_ud(set_tensor_data_ud) {
+     int trace = 0;
+     if (getenv("LLAMA_TRACE")) {
+@@ -801,6 +802,16 @@ llama_model_loader::llama_model_loader(
+         llm_kv = LLM_KV(llm_arch_from_string(arch_name));
+     }
+ 
++    // sidecars come after the model and all its shards, so they can be checked against the complete model
++    if (sidecar_paths != nullptr && sidecar_paths[0] != nullptr) {
++        if (files.empty() || !metadata_ptr) {
++            throw std::runtime_error(format("%s: sidecar files require a model loaded from a GGUF file", __func__));
++        }
++        for (const char * const * path = sidecar_paths; *path != nullptr; ++path) {
++            load_sidecar(*path);
++        }
++    }
++
+     n_kv      = gguf_get_n_kv(metadata);
+     n_tensors = weights_map.size();
+ 
+diff --git a/src/llama-model-loader.h b/src/llama-model-loader.h
+index e2db7395b..638605171 100644
+--- a/src/llama-model-loader.h
++++ b/src/llama-model-loader.h
+@@ -185,7 +185,11 @@ struct llama_model_loader {
+         bool no_alloc,
+         bool load_mtp,
+         const llama_model_kv_override * param_overrides_p,
+-        const llama_model_tensor_buft_override * param_tensor_buft_overrides_p);
++        const llama_model_tensor_buft_override * param_tensor_buft_overrides_p,
++        const char * const * sidecar_paths = nullptr);
++
++    // open a sidecar GGUF as an additional file: add its tensors and the metadata its adapter type allows
++    void load_sidecar(const std::string & path);
+ 
+     template<typename T>
+     typename std::enable_if<std::is_integral<T>::value, bool>::type
+diff --git a/src/llama-model-sidecar.cpp b/src/llama-model-sidecar.cpp
+new file mode 100644
+index 000000000..6488ed38a
+--- /dev/null
++++ b/src/llama-model-sidecar.cpp
+@@ -0,0 +1,234 @@
++#include "llama-model-loader.h"
++
++#include "llama-impl.h"
++
++#include "gguf.h"
++
++#include <algorithm>
++#include <cinttypes>
++#include <map>
++#include <set>
++#include <stdexcept>
++
++// Sidecar GGUF files add tensors, and the few metadata keys that go with them, to a model without rewriting the
++// model file. A sidecar is an adapter (general.type = "adapter") and every adapter.type has its own rules: the keys
++// it may set, the tensors it may add, and the model it fits. Anything else in the file is ignored.
++//
++// After a sidecar is applied the loader is in the same state as if a model file holding both had been loaded:
++// the tensors are in weights_map with their own source file (so mmap and device placement work as usual) and the
++// keys are in the model metadata.
++
++static int sidecar_find_key(const gguf_context * ctx, const std::string & key, gguf_type type, const std::string & path) {
++    const int64_t id = gguf_find_key(ctx, key.c_str());
++    if (id < 0) {
++        throw std::runtime_error(format("sidecar %s: missing key %s", path.c_str(), key.c_str()));
++    }
++    if (gguf_get_kv_type(ctx, id) != type) {
++        throw std::runtime_error(format("sidecar %s: key %s has type %s, expected %s", path.c_str(), key.c_str(),
++                    gguf_type_name(gguf_get_kv_type(ctx, id)), gguf_type_name(type)));
++    }
++    return (int) id;
++}
++
++static std::string sidecar_get_str(const gguf_context * ctx, const std::string & key, const std::string & path) {
++    return gguf_get_val_str(ctx, sidecar_find_key(ctx, key, GGUF_TYPE_STRING, path));
++}
++
++static uint32_t sidecar_get_u32(const gguf_context * ctx, const std::string & key, const std::string & path) {
++    return gguf_get_val_u32(ctx, sidecar_find_key(ctx, key, GGUF_TYPE_UINT32, path));
++}
++
++static std::vector<uint32_t> sidecar_get_arr_u32(const gguf_context * ctx, const std::string & key, const std::string & path) {
++    const int id = sidecar_find_key(ctx, key, GGUF_TYPE_ARRAY, path);
++    const gguf_type type = gguf_get_arr_type(ctx, id);
++    if (type != GGUF_TYPE_UINT32 && type != GGUF_TYPE_INT32) {
++        throw std::runtime_error(format("sidecar %s: key %s must be an array of 32-bit integers", path.c_str(), key.c_str()));
++    }
++    const uint32_t * data = static_cast<const uint32_t *>(gguf_get_arr_data(ctx, id));
++    return std::vector<uint32_t>(data, data + gguf_get_arr_n(ctx, id));
++}
++
++//
++// adapter.type = "qsa_indexer": the indexer of Qwen Sparse Attention (QSA)
++//
++
++static void sidecar_apply_qsa_indexer(llama_model_loader & ml, const gguf_context * sc, ggml_context * ctx, const std::string & path) {
++    const std::string arch = ml.get_arch_name();
++
++    // the model must not bring any of the metadata this sidecar sets
++    const llm_kv keys_set[] = {
++        LLM_KV_ATTENTION_INDEXER_HEAD_COUNT,
++        LLM_KV_ATTENTION_INDEXER_KEY_LENGTH,
++        LLM_KV_ATTENTION_INDEXER_TOP_K,
++        LLM_KV_ATTENTION_COMPRESS_RATIOS,
++    };
++    for (const llm_kv kid : keys_set) {
++        if (gguf_find_key(ml.metadata, ml.llm_kv(kid).c_str()) >= 0) {
++            throw std::runtime_error(format("sidecar %s: the model already has QSA indexer metadata (key %s)",
++                        path.c_str(), ml.llm_kv(kid).c_str()));
++        }
++    }
++
++    // check that the sidecar was made for this kind of model
++    const std::string target_arch = sidecar_get_str(sc, "qsa.target.architecture", path);
++    if (target_arch != arch) {
++        throw std::runtime_error(format("sidecar %s: made for architecture '%s', but the model is '%s'",
++                    path.c_str(), target_arch.c_str(), arch.c_str()));
++    }
++
++    uint32_t n_embd    = 0;
++    uint32_t n_block   = 0;
++    uint32_t n_nextn   = 0;
++    ml.get_key(LLM_KV_EMBEDDING_LENGTH,    n_embd);
++    ml.get_key(LLM_KV_BLOCK_COUNT,         n_block);
++    ml.get_key(LLM_KV_NEXTN_PREDICT_LAYERS, n_nextn, false);
++
++    const uint32_t target_n_embd = sidecar_get_u32(sc, "qsa.target.embedding_length", path);
++    if (target_n_embd != n_embd) {
++        throw std::runtime_error(format("sidecar %s: made for embedding length %u, but the model has %u",
++                    path.c_str(), target_n_embd, n_embd));
++    }
++
++    const uint32_t target_n_trunk = sidecar_get_u32(sc, "qsa.target.n_layer_trunk", path);
++    if (n_nextn > n_block || target_n_trunk != n_block - n_nextn) {
++        throw std::runtime_error(format("sidecar %s: made for a model with %u trunk layers, but the model has %u (block_count %u, nextn %u)",
++                    path.c_str(), target_n_trunk, n_block - std::min(n_nextn, n_block), n_block, n_nextn));
++    }
++
++    // the indexer configuration
++    const std::string key_n_head = ml.llm_kv(LLM_KV_ATTENTION_INDEXER_HEAD_COUNT);
++    const std::string key_len    = ml.llm_kv(LLM_KV_ATTENTION_INDEXER_KEY_LENGTH);
++    const std::string key_top_k  = ml.llm_kv(LLM_KV_ATTENTION_INDEXER_TOP_K);
++
++    const uint32_t n_head     = sidecar_get_u32(sc, key_n_head, path);
++    const uint32_t head_size  = sidecar_get_u32(sc, key_len, path);
++    const uint32_t top_k      = sidecar_get_u32(sc, key_top_k, path);
++    const uint32_t block_size = sidecar_get_u32(sc, "qsa.block_size", path);
++
++    if (n_head == 0 || head_size == 0 || n_head > 1024 || head_size > 65536) {
++        throw std::runtime_error(format("sidecar %s: invalid indexer heads %u x %u", path.c_str(), n_head, head_size));
++    }
++    if (block_size < 2 || top_k == 0 || top_k % block_size != 0) {
++        throw std::runtime_error(format("sidecar %s: the block size (%u) must be above 1 and divide the budget (%u)",
++                    path.c_str(), block_size, top_k));
++    }
++
++    const std::vector<uint32_t> layers = sidecar_get_arr_u32(sc, "qsa.layers", path);
++    if (layers.empty()) {
++        throw std::runtime_error(format("sidecar %s: qsa.layers is empty", path.c_str()));
++    }
++
++    // the tensors this sidecar must hold, no more and no less
++    std::map<std::string, std::vector<int64_t>> expected;
++    std::set<uint32_t> seen;
++    for (const uint32_t il : layers) {
++        if (il >= target_n_trunk || !seen.insert(il).second) {
++            throw std::runtime_error(format("sidecar %s: invalid or repeated layer %u in qsa.layers", path.c_str(), il));
++        }
++        // QSA replaces the attention of a layer, a recurrent layer has none
++        if (ml.get_weight(format("blk.%u.attn_output.weight", il).c_str()) == nullptr) {
++            throw std::runtime_error(format("sidecar %s: layer %u of the model has no attention", path.c_str(), il));
++        }
++        const std::string prefix = format("blk.%u.indexer.", il);
++        expected[prefix + "q_proj.weight"]     = { n_embd, int64_t(n_head) * head_size };
++        expected[prefix + "k_proj.weight"]     = { n_embd, head_size };
++        expected[prefix + "q_norm.weight"]     = { head_size };
++        expected[prefix + "k_norm.pre_weight"] = { head_size };
++        expected[prefix + "k_norm.weight"]     = { head_size };
++    }
++
++    size_t n_found = 0;
++    for (ggml_tensor * cur = ggml_get_first_tensor(ctx); cur; cur = ggml_get_next_tensor(ctx, cur)) {
++        const auto it = expected.find(cur->name);
++        if (it == expected.end()) {
++            throw std::runtime_error(format("sidecar %s: unexpected tensor '%s'", path.c_str(), cur->name));
++        }
++        if (cur->type != GGML_TYPE_F32) {
++            throw std::runtime_error(format("sidecar %s: tensor '%s' is %s, indexer tensors must be F32",
++                        path.c_str(), cur->name, ggml_type_name(cur->type)));
++        }
++        const std::vector<int64_t> & ne = it->second;
++        bool ok = true;
++        for (size_t i = 0; i < GGML_MAX_DIMS; ++i) {
++            ok = ok && cur->ne[i] == (i < ne.size() ? ne[i] : 1);
++        }
++        if (!ok) {
++            throw std::runtime_error(format("sidecar %s: tensor '%s' has shape [%" PRId64 ", %" PRId64 "], expected [%" PRId64 ", %" PRId64 "]",
++                        path.c_str(), cur->name, cur->ne[0], cur->ne[1], ne[0], ne.size() > 1 ? ne[1] : int64_t(1)));
++        }
++        ++n_found;
++    }
++    if (n_found != expected.size()) {
++        throw std::runtime_error(format("sidecar %s: holds %zu indexer tensors, expected %zu", path.c_str(), n_found, expected.size()));
++    }
++
++    // set the whitelisted keys, the same ones a merged model file carries
++    gguf_set_val_u32(ml.metadata, key_n_head.c_str(), n_head);
++    gguf_set_val_u32(ml.metadata, key_len.c_str(),    head_size);
++    gguf_set_val_u32(ml.metadata, key_top_k.c_str(),  top_k);
++
++    // one compress ratio per block of this model, with or without NextN blocks: 0 means dense attention
++    std::vector<int32_t> ratios(n_block, 0);
++    for (const uint32_t il : layers) {
++        ratios[il] = (int32_t) block_size;
++    }
++    gguf_set_arr_data(ml.metadata, ml.llm_kv(LLM_KV_ATTENTION_COMPRESS_RATIOS).c_str(), GGUF_TYPE_INT32, ratios.data(), ratios.size());
++
++    const int64_t id_version = gguf_find_key(sc, "qsa.indexer.version");
++    LLAMA_LOG_INFO("%s: QSA indexer %s: %zu layers, %u heads x %u, block %u, budget %u tokens\n", __func__,
++            id_version >= 0 && gguf_get_kv_type(sc, id_version) == GGUF_TYPE_STRING ? gguf_get_val_str(sc, id_version) : "(unversioned)",
++            layers.size(), n_head, head_size, block_size, top_k);
++}
++
++//
++// llama_model_loader
++//
++
++void llama_model_loader::load_sidecar(const std::string & path) {
++    struct ggml_context * ctx = nullptr;
++    struct gguf_init_params params = {
++        /*.no_alloc = */ true,
++        /*.ctx      = */ &ctx,
++    };
++    gguf_context_ptr sc { gguf_init_from_file(path.c_str(), params) };
++    ggml_context_ptr ctx_ptr(ctx);
++    if (!sc) {
++        throw std::runtime_error(format("%s: failed to load sidecar GGUF from %s", __func__, path.c_str()));
++    }
++
++    const std::string general_type = sidecar_get_str(sc.get(), "general.type", path);
++    if (general_type != "adapter") {
++        throw std::runtime_error(format("sidecar %s: general.type is '%s', expected 'adapter'", path.c_str(), general_type.c_str()));
++    }
++    const std::string adapter_type = sidecar_get_str(sc.get(), "adapter.type", path);
++    if (adapter_type != "qsa_indexer") {
++        throw std::runtime_error(format("sidecar %s: unsupported adapter.type '%s', supported: 'qsa_indexer'", path.c_str(), adapter_type.c_str()));
++    }
++
++    // a sidecar only adds tensors, it never replaces one
++    for (ggml_tensor * cur = ggml_get_first_tensor(ctx); cur; cur = ggml_get_next_tensor(ctx, cur)) {
++        if (weights_map.count(cur->name) > 0) {
++            throw std::runtime_error(format("sidecar %s: tensor '%s' is duplicated, the model already has it "
++                        "(a model with a merged QSA indexer takes no sidecar)", path.c_str(), cur->name));
++        }
++    }
++
++    sidecar_apply_qsa_indexer(*this, sc.get(), ctx, path);
++
++    if (files.size() >= UINT16_MAX) {
++        throw std::runtime_error("too many model files");
++    }
++    files.emplace_back(new llama_file(path.c_str(), "rb", use_direct_io));
++    contexts.emplace_back(std::move(ctx_ptr));
++
++    const uint16_t file_idx = files.size() - 1;
++    size_t n_added = 0;
++    for (ggml_tensor * cur = ggml_get_first_tensor(ctx); cur; cur = ggml_get_next_tensor(ctx, cur)) {
++        n_elements += ggml_nelements(cur);
++        n_bytes    += ggml_nbytes(cur);
++        weights_map.emplace(cur->name, llama_tensor_weight(files.back().get(), file_idx, sc.get(), cur));
++        ++n_added;
++    }
++
++    LLAMA_LOG_INFO("%s: added %zu tensors from sidecar %s\n", __func__, n_added, path.c_str());
++}
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index 4de6e71c1..7b98b9429 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -3678,6 +3678,7 @@ llama_model_params llama_model_default_params() {
+         /*.progress_callback           =*/ nullptr,
+         /*.progress_callback_user_data =*/ nullptr,
+         /*.kv_overrides                =*/ nullptr,
++        /*.sidecar_paths               =*/ nullptr,
+         /*.vocab_only                  =*/ false,
+         /*.check_tensors               =*/ false,
+         /*.use_extra_bufts             =*/ true,
+diff --git a/src/llama-quant.cpp b/src/llama-quant.cpp
+index 2c93e16dc..8c3e11d56 100644
+--- a/src/llama-quant.cpp
++++ b/src/llama-quant.cpp
+@@ -3230,7 +3230,8 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
+     const llama_model_kv_override * kv_overrides = params->kv_overrides;
+     std::vector<std::string> splits = {};
+     llama_model_loader ml(/*metadata*/ nullptr, /*set_tensor_data*/ nullptr, /*set_tensor_data_ud*/ nullptr,
+-        fname_inp, splits, /*file*/ nullptr, /*load_mode*/ load_mode, /*check_tensors*/ true, /*no_alloc*/ false, /*load_mtp*/ true, kv_overrides, nullptr);
++        fname_inp, splits, /*file*/ nullptr, /*load_mode*/ load_mode, /*check_tensors*/ true, /*no_alloc*/ false, /*load_mtp*/ true, kv_overrides, nullptr,
++        /*sidecar_paths*/ nullptr);
+     ml.init_mappings(false); // no prefetching
+ 
+     auto mparams = llama_model_default_params();
+diff --git a/src/llama.cpp b/src/llama.cpp
+index cee6a7dc4..fa92f24d4 100644
+--- a/src/llama.cpp
++++ b/src/llama.cpp
+@@ -317,7 +317,8 @@ static std::pair<int, llama_model *> llama_model_load(struct gguf_context * meta
+         const std::string & fname, std::vector<std::string> & splits, FILE * file, llama_model_params & params) {
+     try {
+         llama_model_loader ml(metadata, set_tensor_data, set_tensor_data_ud, fname, splits, file, params.load_mode,
+-            params.check_tensors, params.no_alloc, params.load_mtp, params.kv_overrides, params.tensor_buft_overrides);
++            params.check_tensors, params.no_alloc, params.load_mtp, params.kv_overrides, params.tensor_buft_overrides,
++            params.sidecar_paths);
+ 
+         ml.lazy.mode = params.lazy_mode;
+ 
+diff --git a/tools/imatrix/imatrix.cpp b/tools/imatrix/imatrix.cpp
+index 7abd83ead..7dc43c310 100644
+--- a/tools/imatrix/imatrix.cpp
++++ b/tools/imatrix/imatrix.cpp
+@@ -1984,6 +1984,7 @@ int main(int argc, char ** argv) {
+     if (use_draft) {
+         auto mparams_sidecar = common_model_params_to_llama(params);
+         mparams_sidecar.load_mtp = true;
++        mparams_sidecar.sidecar_paths = nullptr; // a QSA indexer belongs to the target model
+         model_draft.reset(llama_model_load_from_file(params.speculative.draft.mparams.path.c_str(), mparams_sidecar));
+         if (model_draft == nullptr) {
+             LOG_ERR("%s: failed to load the draft model '%s'\n", __func__, params.speculative.draft.mparams.path.c_str());
+-- 
+2.43.0
+

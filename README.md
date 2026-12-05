@@ -1,0 +1,93 @@
+# llama.cpp QSA indexer sidecar patches
+
+Patches for [llama.cpp](https://github.com/ggml-org/llama.cpp) tag `b13004` (commit `a105b1924`). With them, any Qwen3.8-27B GGUF can run QSA (Qwen Sparse Attention): the QSA indexer comes from a separate small GGUF file (the sidecar). A merged QSA model is no longer required.
+
+```sh
+llama-server -m Qwen3.8-27B-UD-Q4_K_M.gguf --qsa-indexer qsa-indexer-v2.gguf
+```
+
+Status: **work in progress.** Base + sidecar is bit-identical to the merged model. Speed and some checks are still open; see the [issues](../../issues).
+
+---
+
+## Overview
+
+- **What QSA does:** in each of the 16 attention layers of Qwen3.8-27B (3, 7, …, 63), a small indexer scores the past context in blocks of 4 tokens. Each token attends only to the top 512 blocks (2048 tokens) plus its own block.
+- **The sidecar:** a GGUF holding only the indexer, as 80 F32 tensors with the `qsa_indexer` adapter metadata. At load time it is attached to a dense Qwen3.8-27B GGUF; the model file itself is not modified. Any quantization should work.
+- **Design policy:** these patches are not optimized for one GPU generation. They use only existing ggml operations, with no new CUDA kernels, and leave kernel and type choices to ggml on each backend and GPU generation. The V100-oriented llama.cpp fork is used only as a reference for semantics and numerics; none of its code was taken.
+
+## Patches
+
+| # | Content |
+|---|---|
+| 0001 | `llama : load sidecar GGUF files, add a QSA indexer sidecar (--qsa-indexer)` — generic sidecar GGUF loading (`llama_model_params::sidecar_paths`), the `--qsa-indexer` / `LLAMA_ARG_QSA_INDEXER` option, and load-time validation |
+| 0002 | `model : Qwen Sparse Attention (QSA) for qwen35` — QSA path for qwen35, sharing helpers factored out of qwen4exp; qwen4exp builds the same graph as before |
+| 0003 | `convert, docs, tests : QSA indexer sidecar` — `convert_qsa_indexer_to_gguf.py`, `scripts/qsa-strip-indexer.py`, `docs/qsa-sidecar.md`, `tests/test-qsa-sidecar` |
+
+28 files changed, +1992 / −341.
+
+## Build
+
+```sh
+git clone https://github.com/ggml-org/llama.cpp
+cd llama.cpp
+git checkout b13004
+git am /path/to/llama.cpp-qsa-sidecar/patches/*.patch
+
+# CUDA example (requires CUDA 12.8 or later when 120a is included)
+cmake -B build -DGGML_CUDA=ON \
+  -DCMAKE_CUDA_ARCHITECTURES="70-real;75-real;80-real;86-real;89-real;90-real;120a-real"
+cmake --build build -j
+```
+
+`git am` on b13004 was checked to reproduce exactly the same tree as the development branch.
+
+## Usage
+
+```sh
+# Create a sidecar from a merged QSA GGUF (indexer tensors are copied byte for byte)
+python convert_qsa_indexer_to_gguf.py Qwen3.8-27B-QSA-Q4_K_M.gguf \
+  --outfile qsa-indexer-v2.gguf --indexer-version v2
+
+# Create a sidecar from the training weights (.safetensors / .pt; norms stored as 1 + w in F32)
+python convert_qsa_indexer_to_gguf.py qsa_indexers.pt \
+  --outfile qsa-indexer-v2.gguf --indexer-version v2
+
+# Run
+llama-server -m Qwen3.8-27B-UD-Q4_K_M.gguf --qsa-indexer qsa-indexer-v2.gguf
+# Works together with MTP
+llama-server -m Qwen3.8-27B-UD-Q4_K_M.gguf --qsa-indexer qsa-indexer-v2.gguf --spec-type draft-mtp
+```
+
+The sidecar format, the load-time checks, the computation and the limitations are described in `docs/qsa-sidecar.md`, which patch 0003 adds.
+
+### Main limitations
+
+- The MTP (NextN) layer attends densely.
+- In requests with image, video or other embedding input, tokens from the first embedding input onward attend densely.
+- `llama-bench` does not accept `--qsa-indexer`. Benchmark a merged GGUF instead; it computes the same thing bit for bit.
+- The indexer key cache is always F32: 16 KiB per cell, 256 MiB at 16k.
+- **Speed:** QSA only skips unselected blocks when the backend's flash attention gathers just the finite cells of a sparse mask (e.g. CUDA on Turing and newer at long context). On Volta (V100) the selection is applied as a mask over the whole context, so QSA is a few percent slower than dense.
+
+## Verification summary
+
+Details are in [VERIFICATION.md](VERIFICATION.md).
+
+| Item | Result |
+|---|---|
+| Stripped base + sidecar vs merged QSA, real weights, 4 prompts | **Pass**: logits at every position bit-identical, greedy 64 tokens identical, selected block sets identical |
+| Selection semantics vs the PyTorch reference | **Pass**: Jaccard ≥ 0.992 against the reference selection computed from our own inputs |
+| Rollback under MTP + QSA | **Pass**: bit-exact on both the checkpoint path and the RS path |
+| Load errors: merged + sidecar, target mismatches, wrong shape, non-adapter file, missing file | **Pass** |
+| qwen4exp unchanged | **Pass**: every node of the graph identical before and after |
+| test-backend-ops (builtin) | **Pass**: 3288/3288, sparse FA 50/50, mulmat-f32 322/322 |
+| ctest (CPU) | 68/71; the 3 failures are environmental (missing git-lfs or torch) |
+| KL / PPL vs dense at 16k | KLD 0.044 (exact base), 0.022 (another revision) |
+| KL / PPL vs dense at 32k | Another revision only: KLD 0.0054, PPL ratio 1.001 |
+| All-generation build (sm_70–120a) | **Not done**: only sm_70 and sm_89 builds confirmed |
+| Speed | V100 only: QSA is 6–9% slower than dense (see above) |
+
+## License and references
+
+- Upstream: [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp) (MIT)
+- QSA reference implementation: [higa2515/Qwen3.8-27B-QSA-BF16](https://huggingface.co/higa2515/Qwen3.8-27B-QSA-BF16) (`indexer.py`, `modeling_qsa.py`)

@@ -1,0 +1,1107 @@
+From 99bb3b31aaef9dbb0dba9a9fd78c3da296172a73 Mon Sep 17 00:00:00 2001
+From: kuraneko1 <98832587+kuraneko1@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 18:06:07 +0900
+Subject: [PATCH 3/3] convert, docs, tests : QSA indexer sidecar
+
+- convert_qsa_indexer_to_gguf.py makes a sidecar from a merged QSA GGUF
+  (tensors copied byte for byte) or from the training indexer weights in
+  .safetensors / .pt form (norms stored as 1 + weight, computed in F32)
+- docs/qsa-sidecar.md: usage, format, load checks, computation and
+  limitations
+- tests/test-qsa-sidecar: on a tiny random qwen35 model, base + sidecar
+  matches the merged model bit for bit; also covers the NextN-less base,
+  batch shapes, rollback, state restore, embedding input and the load
+  errors
+- scripts/qsa-strip-indexer.py makes a dense base model from a merged
+  QSA GGUF, for comparisons on real weights
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ convert_qsa_indexer_to_gguf.py | 263 ++++++++++++++++++
+ docs/qsa-sidecar.md            | 126 +++++++++
+ scripts/qsa-strip-indexer.py   | 153 ++++++++++
+ tests/CMakeLists.txt           |   1 +
+ tests/test-qsa-sidecar.cpp     | 495 +++++++++++++++++++++++++++++++++
+ 5 files changed, 1038 insertions(+)
+ create mode 100755 convert_qsa_indexer_to_gguf.py
+ create mode 100644 docs/qsa-sidecar.md
+ create mode 100755 scripts/qsa-strip-indexer.py
+ create mode 100644 tests/test-qsa-sidecar.cpp
+
+diff --git a/convert_qsa_indexer_to_gguf.py b/convert_qsa_indexer_to_gguf.py
+new file mode 100755
+index 000000000..b9e4bf98a
+--- /dev/null
++++ b/convert_qsa_indexer_to_gguf.py
+@@ -0,0 +1,263 @@
++#!/usr/bin/env python3
++"""Make a QSA indexer sidecar GGUF (adapter.type = qsa_indexer), see docs/qsa-sidecar.md.
++
++Two sources:
++
++  * a merged QSA GGUF: its indexer tensors are copied byte for byte
++        convert_qsa_indexer_to_gguf.py model-QSA.gguf --outfile qsa-indexer.gguf --indexer-version v2
++
++  * the training indexer weights, .safetensors or .pt: the norms are stored as 1 + weight, computed in F32
++        convert_qsa_indexer_to_gguf.py qsa_indexers.pt --outfile qsa-indexer.gguf --indexer-version v2
++
++Indexer tensors are always F32. This script never converts them to another type.
++"""
++
++from __future__ import annotations
++
++import argparse
++import hashlib
++import json
++import logging
++import os
++import re
++import struct
++import sys
++from pathlib import Path
++
++import numpy as np
++
++if 'NO_LOCAL_GGUF' not in os.environ:
++    sys.path.insert(1, str(Path(__file__).parent / 'gguf-py'))
++import gguf
++
++logger = logging.getLogger("qsa-indexer-to-gguf")
++
++# per layer: name in the training weights -> GGUF tensor suffix, and whether it is a zero centered norm weight
++TRAINING_TENSORS = {
++    "q_proj.weight": ("q_proj.weight",     False),
++    "k_proj.weight": ("k_proj.weight",     False),
++    "q_norm":        ("q_norm.weight",     True),
++    "k_norm":        ("k_norm.pre_weight", True),  # norm of each token key, before pooling
++    "k_block_norm":  ("k_norm.weight",     True),  # norm of each pooled block key
++}
++
++
++def tensor_name(layer: int, suffix: str) -> str:
++    return f"blk.{layer}.indexer.{suffix}"
++
++
++def sha256_file(path: Path) -> str:
++    digest = hashlib.sha256()
++    with open(path, "rb") as f:
++        while chunk := f.read(1 << 24):
++            digest.update(chunk)
++    return digest.hexdigest()
++
++
++class Indexer:
++    def __init__(self) -> None:
++        self.arch = "qwen35"
++        self.n_embd = 0
++        self.n_layer_trunk = 0
++        self.n_head = 0
++        self.head_size = 0
++        self.top_k = 0
++        self.block_size = 0
++        self.layers: list[int] = []
++        self.tensors: dict[str, np.ndarray] = {}  # F32, in numpy (reversed GGUF) shape order
++
++
++def read_merged_gguf(path: Path, args: argparse.Namespace) -> Indexer:
++    reader = gguf.GGUFReader(path)
++
++    def get(key: str, default=None):
++        field = reader.get_field(key)
++        if field is None:
++            if default is not None:
++                return default
++            sys.exit(f"{path}: missing key {key}, is this a merged QSA GGUF?")
++        return field.contents()
++
++    res = Indexer()
++    res.arch = get("general.architecture")
++    res.n_embd = get(f"{res.arch}.embedding_length")
++    res.n_layer_trunk = get(f"{res.arch}.block_count") - get(f"{res.arch}.nextn_predict_layers", 0)
++    res.n_head = get(f"{res.arch}.attention.indexer.head_count")
++    res.head_size = get(f"{res.arch}.attention.indexer.key_length")
++    res.top_k = get(f"{res.arch}.attention.indexer.top_k")
++
++    ratios = get(f"{res.arch}.attention.compress_ratios")
++    res.layers = [il for il, r in enumerate(ratios) if r > 0]
++    sizes = {ratios[il] for il in res.layers}
++    if len(sizes) != 1:
++        sys.exit(f"{path}: expected one compress ratio on the QSA layers, found {sorted(sizes)}")
++    res.block_size = sizes.pop()
++
++    by_name = {t.name: t for t in reader.tensors}
++    for il in res.layers:
++        for suffix, _ in TRAINING_TENSORS.values():
++            name = tensor_name(il, suffix)
++            t = by_name.get(name)
++            if t is None:
++                sys.exit(f"{path}: missing tensor {name}")
++            if t.tensor_type != gguf.GGMLQuantizationType.F32:
++                sys.exit(f"{path}: tensor {name} is {t.tensor_type.name}, indexer tensors must be F32")
++            res.tensors[name] = np.array(t.data, dtype=np.float32, copy=True)
++
++    n_found = sum(1 for n in by_name if re.match(r"blk\.\d+\.indexer\.", n))
++    if n_found != len(res.tensors):
++        sys.exit(f"{path}: holds {n_found} indexer tensors, expected {len(res.tensors)}")
++    return res
++
++
++def load_safetensors(path: Path) -> dict[str, np.ndarray]:
++    result = {}
++    with open(path, "rb") as f:
++        header_size = struct.unpack("<Q", f.read(8))[0]
++        header = json.loads(f.read(header_size))
++        for name, info in header.items():
++            if name == "__metadata__":
++                continue
++            if info["dtype"] != "F32":
++                sys.exit(f"{path}: tensor {name} is {info['dtype']}, expected F32")
++            begin, end = info["data_offsets"]
++            f.seek(8 + header_size + begin)
++            result[name] = np.frombuffer(f.read(end - begin), dtype="<f4").reshape(info["shape"])
++    return result
++
++
++def load_torch(path: Path) -> dict[str, np.ndarray]:
++    import torch
++
++    state = torch.load(path, map_location="cpu", weights_only=True)
++    flat = {}
++
++    def walk(obj, prefix: str) -> None:
++        if isinstance(obj, dict):
++            for key, value in obj.items():
++                walk(value, f"{prefix}.{key}" if prefix else str(key))
++        elif isinstance(obj, torch.Tensor):
++            if obj.dtype != torch.float32:
++                sys.exit(f"{path}: tensor {prefix} is {obj.dtype}, expected float32")
++            flat[prefix] = obj.detach().contiguous().numpy()
++        else:
++            sys.exit(f"{path}: unexpected entry {prefix} of type {type(obj).__name__}")
++
++    walk(state, "")
++    return flat
++
++
++def read_training_weights(path: Path, args: argparse.Namespace) -> Indexer:
++    state = load_safetensors(path) if path.suffix == ".safetensors" else load_torch(path)
++
++    # "model.language_model.layers.3.self_attn._qsa_indexer.q_norm" or "3.q_norm"
++    pattern = re.compile(r"(?:^|.*\.layers\.)(\d+)(?:\.self_attn\._qsa_indexer)?\.(q_proj\.weight|k_proj\.weight|q_norm|k_norm|k_block_norm)$")
++    per_layer: dict[int, dict[str, np.ndarray]] = {}
++    for name, value in state.items():
++        m = pattern.match(name)
++        if not m:
++            sys.exit(f"{path}: unexpected tensor {name}")
++        per_layer.setdefault(int(m.group(1)), {})[m.group(2)] = value
++
++    res = Indexer()
++    res.arch = args.arch
++    res.n_layer_trunk = args.n_layer_trunk
++    res.top_k = args.top_k
++    res.block_size = args.block_size
++    res.layers = sorted(per_layer)
++    if not res.layers:
++        sys.exit(f"{path}: no indexer tensors")
++
++    first = per_layer[res.layers[0]]
++    res.head_size = first["k_proj.weight"].shape[0]
++    res.n_embd = first["k_proj.weight"].shape[1]
++    res.n_head = first["q_proj.weight"].shape[0] // res.head_size
++
++    shapes = {
++        "q_proj.weight": (res.n_head * res.head_size, res.n_embd),
++        "k_proj.weight": (res.head_size, res.n_embd),
++        "q_norm":        (res.head_size,),
++        "k_norm":        (res.head_size,),
++        "k_block_norm":  (res.head_size,),
++    }
++    for il in res.layers:
++        if il >= res.n_layer_trunk:
++            sys.exit(f"{path}: layer {il} is outside the {res.n_layer_trunk} trunk layers")
++        for src, (suffix, zero_centered) in TRAINING_TENSORS.items():
++            if src not in per_layer[il]:
++                sys.exit(f"{path}: layer {il} has no {src}")
++            value = per_layer[il][src]
++            if value.shape != shapes[src]:
++                sys.exit(f"{path}: layer {il} {src} has shape {value.shape}, expected {shapes[src]}")
++            if zero_centered:
++                # fold the scale 1 + w in F32, correctly rounded; never in a 16-bit float type
++                value = value.astype(np.float32) + np.float32(1.0)
++            res.tensors[tensor_name(il, suffix)] = np.ascontiguousarray(value, dtype=np.float32)
++    return res
++
++
++def write_sidecar(indexer: Indexer, outfile: Path, args: argparse.Namespace, source_sha256: str) -> None:
++    arch = indexer.arch
++    writer = gguf.GGUFWriter(outfile, arch)
++    writer.add_type("adapter")
++    writer.add_string(gguf.Keys.Adapter.TYPE, "qsa_indexer")
++    writer.add_name(f"QSA indexer {args.indexer_version}")
++
++    writer.add_uint32(f"{arch}.attention.indexer.head_count", indexer.n_head)
++    writer.add_uint32(f"{arch}.attention.indexer.key_length", indexer.head_size)
++    writer.add_uint32(f"{arch}.attention.indexer.top_k", indexer.top_k)
++
++    writer.add_uint32("qsa.block_size", indexer.block_size)
++    writer.add_array("qsa.layers", indexer.layers)
++    writer.add_string("qsa.indexer.version", args.indexer_version)
++
++    writer.add_string("qsa.target.architecture", arch)
++    writer.add_uint32("qsa.target.embedding_length", indexer.n_embd)
++    writer.add_uint32("qsa.target.n_layer_trunk", indexer.n_layer_trunk)
++
++    if args.source_repo:
++        writer.add_string("qsa.source.repo", args.source_repo)
++    writer.add_string("qsa.source.sha256", source_sha256)
++
++    for il in indexer.layers:
++        for suffix, _ in TRAINING_TENSORS.values():
++            name = tensor_name(il, suffix)
++            data = indexer.tensors[name]
++            assert data.dtype == np.float32
++            writer.add_tensor(name, data)
++
++    writer.write_header_to_file()
++    writer.write_kv_data_to_file()
++    writer.write_tensors_to_file()
++    writer.close()
++
++
++def main() -> None:
++    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
++    parser.add_argument("input", type=Path, help="merged QSA .gguf, or training indexer .safetensors / .pt")
++    parser.add_argument("--outfile", type=Path, required=True, help="sidecar GGUF to write")
++    parser.add_argument("--indexer-version", default="unspecified", help="stored as qsa.indexer.version")
++    parser.add_argument("--source-repo", help="stored as qsa.source.repo")
++    training = parser.add_argument_group("training weights only (a merged GGUF carries these)")
++    training.add_argument("--arch", default="qwen35", help="target architecture (default: %(default)s)")
++    training.add_argument("--n-layer-trunk", type=int, default=64, help="trunk layers of the target model (default: %(default)s)")
++    training.add_argument("--top-k", type=int, default=2048, help="attention budget in tokens (default: %(default)s)")
++    training.add_argument("--block-size", type=int, default=4, help="tokens per key block (default: %(default)s)")
++    args = parser.parse_args()
++
++    logging.basicConfig(level=logging.INFO)
++
++    if args.input.suffix == ".gguf":
++        indexer = read_merged_gguf(args.input, args)
++    elif args.input.suffix in (".safetensors", ".pt", ".pth", ".bin"):
++        indexer = read_training_weights(args.input, args)
++    else:
++        sys.exit(f"unknown input type: {args.input}")
++
++    logger.info("hashing %s", args.input)
++    write_sidecar(indexer, args.outfile, args, sha256_file(args.input))
++    logger.info("wrote %s: %d tensors on %d layers", args.outfile, len(indexer.tensors), len(indexer.layers))
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/docs/qsa-sidecar.md b/docs/qsa-sidecar.md
+new file mode 100644
+index 000000000..ebe705dd3
+--- /dev/null
++++ b/docs/qsa-sidecar.md
+@@ -0,0 +1,126 @@
++# QSA indexer sidecar
++
++Qwen3.8-27B-QSA is the dense Qwen3.8-27B plus a small indexer on its 16 attention layers. The indexer scores
++blocks of 4 tokens, and each query attends to the best blocks (a budget of 2048 tokens) and to its own block,
++instead of to the whole context. The other weights are those of the dense model.
++
++The indexer can be shipped inside the model file ("merged"), or as a second, small GGUF file that is added to a
++dense Qwen3.8-27B GGUF at load time. The model file stays untouched.
++
++## Usage
++
++```sh
++llama-server -m Qwen3.8-27B-UD-Q4_K_M.gguf --qsa-indexer qsa-indexer-v2.gguf
++```
++
++`--qsa-indexer FNAME` (environment variable `LLAMA_ARG_QSA_INDEXER`) works with every tool that takes the common
++model arguments. Any quantization of Qwen3.8-27B should work, including split files, with or without the NextN/MTP
++block. A merged QSA GGUF needs no argument.
++
++The log shows what was loaded:
++
++```
++sidecar_apply_qsa_indexer: QSA indexer v2: 16 layers, 4 heads x 128, block 4, budget 2048 tokens
++load_arch_tensors: QSA on 16 layers, blocks of 4 tokens, budget 2048 tokens
++```
++
++Programs using the C API pass a NULL-terminated list of paths in `llama_model_params::sidecar_paths`.
++
++## Making a sidecar
++
++```sh
++# from a merged QSA GGUF: the indexer tensors are copied byte for byte
++python convert_qsa_indexer_to_gguf.py Qwen3.8-27B-QSA-Q4_K_M.gguf --outfile qsa-indexer-v2.gguf --indexer-version v2
++
++# from the training weights (.safetensors, or .pt, which needs torch)
++python convert_qsa_indexer_to_gguf.py qsa_indexers.pt --outfile qsa-indexer-v2.gguf --indexer-version v2
++```
++
++The training weights store the three norms zero centered. The converter stores `1 + weight`, computed in F32.
++Both routes give bit-identical tensors for the same indexer. For training weights the target model is described
++by `--arch`, `--n-layer-trunk`, `--top-k` and `--block-size`; the defaults are those of Qwen3.8-27B-QSA.
++
++## Format
++
++A sidecar is a GGUF adapter file.
++
++| key | type | Qwen3.8-27B-QSA |
++|---|---|---|
++| `general.type` | string | `adapter` |
++| `adapter.type` | string | `qsa_indexer` |
++| `qwen35.attention.indexer.head_count` | u32 | 4 |
++| `qwen35.attention.indexer.key_length` | u32 | 128 |
++| `qwen35.attention.indexer.top_k` | u32 | 2048 (tokens) |
++| `qsa.block_size` | u32 | 4 |
++| `qsa.layers` | u32 or i32 array | 3, 7, ..., 63 |
++| `qsa.target.architecture` | string | `qwen35` |
++| `qsa.target.embedding_length` | u32 | 5120 |
++| `qsa.target.n_layer_trunk` | u32 | 64 |
++| `qsa.indexer.version` | string, optional | e.g. `v2` |
++| `qsa.source.repo`, `qsa.source.sha256` | string, optional | where the weights came from |
++
++Five F32 tensors for each layer `L` in `qsa.layers`:
++
++| tensor | shape (GGUF order) | use |
++|---|---|---|
++| `blk.L.indexer.q_proj.weight` | 5120, 4·128 | query projection |
++| `blk.L.indexer.k_proj.weight` | 5120, 128 | key projection |
++| `blk.L.indexer.q_norm.weight` | 128 | RMS norm of each query head |
++| `blk.L.indexer.k_norm.pre_weight` | 128 | RMS norm of each token key |
++| `blk.L.indexer.k_norm.weight` | 128 | RMS norm of each pooled block key |
++
++## What is checked at load time
++
++The load fails with a message when:
++
++- the file is not a GGUF with `general.type = adapter` and `adapter.type = qsa_indexer`
++- the model already has an indexer (tensors or `*.attention.indexer.*` / `compress_ratios` keys), so a merged
++  model takes no sidecar
++- the architecture, embedding length or number of trunk layers (`block_count` minus `nextn_predict_layers`) of
++  the model differ from `qsa.target.*`
++- a layer in `qsa.layers` is repeated, outside the trunk, or has no attention in the model
++- a tensor is missing, unexpected, not F32 or has the wrong shape
++
++Nothing checks that the sidecar belongs to the weights of the model: a sidecar trained for one model loads into
++any model with the same shape. Only the keys listed above are taken from the sidecar.
++
++## Computation
++
++For each token key: `k = rms_norm(k_proj(h), k_norm.pre_weight)`. The 4 keys of a complete block are averaged,
++RMS normalized with `k_norm.weight` and rotated (partial RoPE) at the position of the first token of the block.
++A query `q = rope(rms_norm(q_proj(h), q_norm))` with 4 heads scores a block with the sum over heads of
++`relu(q·k) / sqrt(128)`. It attends to the 512 best of the blocks it has completely seen, plus the tokens of its
++own block up to itself.
++
++Indexer weights, keys, scores and the top-k selection are F32, and the indexer matmuls accumulate in F32. The
++indexer key cache is F32 whatever `--cache-type-k` says: 16 KiB per cell (256 MiB at 16k, 2 GiB at 128k),
++allocated in addition to the attention cache. Only existing ggml operations are used.
++
++## Limitations
++
++- The NextN/MTP block attends densely.
++- Image, video and other embedding input: tokens at or after the first embedding input of their sequence attend
++  densely to the whole context. Tokens decoded before it used QSA; the PyTorch reference instead runs such a
++  request densely from its first token. The two agree whenever at most 2051 tokens come before the first embedding
++  input, since every block then fits the budget and QSA attends to all of them. Removing the embedding input from
++  the sequence brings QSA back.
++- Only `qwen35` reads `qsa_indexer` sidecars for now (the 27B). The loader part is generic, an architecture
++  needs to create the indexer tensors and use them.
++- With `--spec-type` and a separate draft model, the sidecar applies to the main model only. With `draft-mtp` the
++  rejected draft tokens are rolled back exactly, but as with dense attention the verification batches change the
++  rounding of the logits, so a greedy completion can differ from the non-speculative one where two tokens are
++  close. The block selection is discrete, which can turn such rounding differences into larger logit differences.
++- `llama-bench` has its own arguments and takes no `--qsa-indexer`: benchmark a merged file, it computes the same.
++- Speed: attention reads only the selected cells where the backend's flash attention gathers the finite cells of
++  a sparse mask (CUDA on Turing and newer for long contexts, among others). Elsewhere, e.g. CUDA on Volta, the
++  selection is applied as a mask over the whole context, so QSA saves no attention time and the indexer makes
++  token generation a few percent slower than dense.
++- Partial removal of a sequence follows the rules of hybrid models (the recurrent layers need a checkpoint),
++  QSA adds no restriction.
++- `llama-quantize` does not take sidecars: quantize the dense model, then add the sidecar. The indexer is never
++  quantized.
++
++## Testing
++
++`tests/test-qsa-sidecar` checks the loader and the QSA path on a tiny random model. `scripts/qsa-strip-indexer.py`
++makes a dense base model from a merged QSA GGUF, to compare the two ways of loading on real weights.
+diff --git a/scripts/qsa-strip-indexer.py b/scripts/qsa-strip-indexer.py
+new file mode 100755
+index 000000000..fbdb5a56e
+--- /dev/null
++++ b/scripts/qsa-strip-indexer.py
+@@ -0,0 +1,153 @@
++#!/usr/bin/env python3
++"""Remove the QSA indexer from a merged QSA GGUF, to get the dense model it was made from.
++
++Test helper for the qsa_indexer sidecar (docs/qsa-sidecar.md). Every other metadata value and tensor is copied
++byte for byte, in the original order, so an indexer that was appended to a model file comes off exactly.
++
++    qsa-strip-indexer.py merged.gguf base.gguf                 # the model without the indexer
++    qsa-strip-indexer.py merged.gguf base64.gguf --drop-nextn  # also without the NextN/MTP block
++
++No dependencies.
++"""
++
++from __future__ import annotations
++
++import argparse
++import re
++import struct
++import sys
++from pathlib import Path
++
++# GGUF value types and their sizes
++GGUF_UINT32 = 4
++GGUF_STRING = 8
++GGUF_ARRAY = 9
++SIZES = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
++
++
++def read_str(f) -> bytes:
++    return f.read(struct.unpack("<Q", f.read(8))[0])
++
++
++def skip_value(f, vtype: int) -> None:
++    if vtype == GGUF_STRING:
++        read_str(f)
++    elif vtype == GGUF_ARRAY:
++        etype, n = struct.unpack("<IQ", f.read(12))
++        if etype == GGUF_STRING:
++            for _ in range(n):
++                read_str(f)
++        else:
++            f.seek(SIZES[etype] * n, 1)
++    else:
++        f.seek(SIZES[vtype], 1)
++
++
++def pack_str(s: bytes) -> bytes:
++    return struct.pack("<Q", len(s)) + s
++
++
++def main() -> None:
++    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
++    parser.add_argument("merged", type=Path, help="GGUF with a merged QSA indexer")
++    parser.add_argument("output", type=Path, help="GGUF to write, must not exist")
++    parser.add_argument("--drop-nextn", action="store_true", help="also remove the NextN/MTP blocks")
++    args = parser.parse_args()
++
++    if args.output.exists():
++        sys.exit(f"refusing to overwrite {args.output}")
++
++    with open(args.merged, "rb") as f:
++        if f.read(4) != b"GGUF":
++            sys.exit("not a GGUF file")
++        version, n_tensors, n_kv = struct.unpack("<IQQ", f.read(20))
++
++        kvs: list[tuple[str, int, bytes]] = []  # key, type, raw record
++        values: dict[str, object] = {}
++        for _ in range(n_kv):
++            start = f.tell()
++            key = read_str(f).decode()
++            vtype = struct.unpack("<I", f.read(4))[0]
++            if vtype == GGUF_UINT32:
++                values[key] = struct.unpack("<I", f.read(4))[0]
++            elif vtype == GGUF_STRING:
++                values[key] = read_str(f).decode(errors="replace")
++            else:
++                skip_value(f, vtype)
++            end = f.tell()
++            f.seek(start)
++            kvs.append((key, vtype, f.read(end - start)))
++
++        tensors = []  # [name, dims, type, offset, padded size]
++        for _ in range(n_tensors):
++            name = read_str(f).decode()
++            n_dims = struct.unpack("<I", f.read(4))[0]
++            dims = struct.unpack(f"<{n_dims}Q", f.read(8 * n_dims))
++            ttype, offset = struct.unpack("<IQ", f.read(12))
++            tensors.append([name, dims, ttype, offset, 0])
++
++        align = int(values.get("general.alignment", 32))
++        pad = lambda n: (-n) % align
++        data_start = f.tell() + pad(f.tell())
++        data_size = args.merged.stat().st_size - data_start
++        by_offset = sorted(tensors, key=lambda t: t[3])
++        for t, nxt in zip(by_offset, by_offset[1:] + [None]):
++            t[4] = (nxt[3] if nxt else data_size) - t[3]
++
++        arch = str(values["general.architecture"])
++        drop_keys = {
++            f"{arch}.attention.indexer.head_count",
++            f"{arch}.attention.indexer.key_length",
++            f"{arch}.attention.indexer.top_k",
++            f"{arch}.attention.compress_ratios",
++        }
++        if not any(t[0].endswith(".indexer.q_proj.weight") for t in tensors):
++            sys.exit("the model has no QSA indexer")
++
++        n_block = int(values[f"{arch}.block_count"])
++        n_nextn = int(values.get(f"{arch}.nextn_predict_layers", 0))
++        replace = {}
++        n_trunk = n_block
++        if args.drop_nextn:
++            if n_nextn == 0:
++                sys.exit("the model has no NextN block")
++            n_trunk = n_block - n_nextn
++            key = f"{arch}.block_count"
++            replace[key] = pack_str(key.encode()) + struct.pack("<II", GGUF_UINT32, n_trunk)
++            drop_keys.add(f"{arch}.nextn_predict_layers")
++
++        def keep_tensor(name: str) -> bool:
++            if ".indexer." in name:
++                return False
++            m = re.match(r"blk\.(\d+)\.", name)
++            return not (m and int(m.group(1)) >= n_trunk)
++
++        out_kvs = [replace.get(k, raw) for k, _, raw in kvs if k not in drop_keys and not k.startswith("qsa.")]
++        out_tensors = [t for t in tensors if keep_tensor(t[0])]
++
++        with open(args.output, "xb") as w:
++            w.write(b"GGUF" + struct.pack("<IQQ", version, len(out_tensors), len(out_kvs)))
++            for raw in out_kvs:
++                w.write(raw)
++            offset = 0
++            for name, dims, ttype, _, size in out_tensors:
++                w.write(pack_str(name.encode()) + struct.pack("<I", len(dims)) + struct.pack(f"<{len(dims)}Q", *dims))
++                w.write(struct.pack("<IQ", ttype, offset))
++                offset += size + pad(size)
++            w.write(b"\0" * pad(w.tell()))
++            for _, _, _, src_offset, size in out_tensors:
++                f.seek(data_start + src_offset)
++                left = size
++                while left:
++                    chunk = f.read(min(left, 1 << 24))
++                    if not chunk:
++                        sys.exit("unexpected end of file")
++                    w.write(chunk)
++                    left -= len(chunk)
++                w.write(b"\0" * pad(size))
++
++    print(f"{args.output}: {len(out_tensors)} tensors, {len(out_kvs)} keys, {args.output.stat().st_size} bytes")
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 46fd38d5f..6bea6b354 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -192,6 +192,7 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
+     llama_build_and_test(test-batch-alloc.cpp  LABEL behavior  LINK llama)
+     llama_build_and_test(test-kv-cache.cpp LABEL behavior)
+     target_include_directories(test-kv-cache PRIVATE ${PROJECT_SOURCE_DIR}/src)
++    llama_build_and_test(test-qsa-sidecar.cpp LABEL behavior)
+     llama_build_and_test(test-chat.cpp  LABEL behavior  WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
+     target_include_directories(test-chat PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
+     target_link_libraries(test-chat PRIVATE server-context)
+diff --git a/tests/test-qsa-sidecar.cpp b/tests/test-qsa-sidecar.cpp
+new file mode 100644
+index 000000000..fb0ac8edf
+--- /dev/null
++++ b/tests/test-qsa-sidecar.cpp
+@@ -0,0 +1,495 @@
++// QSA indexer sidecar (docs/qsa-sidecar.md) on a tiny random qwen35 model, CPU only
++//
++// A model with a merged indexer is generated, then split into a dense base model and a sidecar. Checks:
++//   - base + sidecar gives the same logits as the merged model, bit for bit
++//   - the indexer is in use, and with a budget above the context it reproduces dense attention
++//   - a base without the NextN block takes the same sidecar
++//   - any batch shape gives the same logits (blocks completed inside a batch, own block)
++//   - rolling back to a checkpoint and restoring a saved state keep the key cache consistent
++//   - embedding input is routed to dense attention
++//   - sidecars that do not fit are refused with a message
++
++#include "ggml-backend.h"
++#include "ggml-cpp.h"
++#include "common.h"
++#include "gguf.h"
++#include "llama-cpp.h"
++
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <filesystem>
++#include <functional>
++#include <random>
++#include <string>
++#include <vector>
++
++#undef NDEBUG
++#include <cassert>
++
++static const uint32_t N_VOCAB = 128;
++static const uint32_t N_EMBD  = 256;
++static const uint32_t N_HEAD  = 4;
++static const uint32_t N_TRUNK = 8; // layers 3 and 7 are attention layers
++static const uint32_t N_CTX   = 256;
++static const uint32_t N_UB    = 16;
++
++static const uint32_t IDX_HEADS = 4;
++static const uint32_t IDX_DIM   = 64;
++static const uint32_t IDX_BLOCK = 4;
++static const std::vector<uint32_t> QSA_LAYERS = { 3, 7 };
++
++static std::string g_log; // everything the library logged since the last clear
++
++static void log_callback(ggml_log_level level, const char * text, void *) {
++    g_log += text;
++    if (level == GGML_LOG_LEVEL_ERROR) {
++        fputs(text, stderr);
++    }
++}
++
++//
++// model files
++//
++
++static gguf_context_ptr make_hparams(uint32_t top_k) {
++    gguf_context_ptr ctx(gguf_init_empty());
++    gguf_context * g = ctx.get();
++
++    gguf_set_val_str(g, "general.architecture",                "qwen35");
++    gguf_set_val_u32(g, "qwen35.vocab_size",                   N_VOCAB);
++    gguf_set_val_u32(g, "qwen35.context_length",               N_CTX);
++    gguf_set_val_u32(g, "qwen35.embedding_length",             N_EMBD);
++    gguf_set_val_u32(g, "qwen35.block_count",                  N_TRUNK + 1);
++    gguf_set_val_u32(g, "qwen35.nextn_predict_layers",         1);
++    gguf_set_val_u32(g, "qwen35.full_attention_interval",      4);
++    gguf_set_val_u32(g, "qwen35.feed_forward_length",          384);
++    gguf_set_val_u32(g, "qwen35.attention.head_count",         N_HEAD);
++    gguf_set_val_u32(g, "qwen35.attention.head_count_kv",      2);
++    gguf_set_val_f32(g, "qwen35.attention.layer_norm_rms_epsilon", 1e-6f);
++    gguf_set_val_u32(g, "qwen35.rope.dimension_count",         32);
++    gguf_set_val_f32(g, "qwen35.rope.freq_base",               1e7f);
++    const uint32_t sections[4] = { 6, 5, 5, 0 };
++    gguf_set_arr_data(g, "qwen35.rope.dimension_sections", GGUF_TYPE_UINT32, sections, 4);
++    gguf_set_val_u32(g, "qwen35.ssm.conv_kernel",              4);
++    gguf_set_val_u32(g, "qwen35.ssm.inner_size",               256);
++    gguf_set_val_u32(g, "qwen35.ssm.state_size",               128);
++    gguf_set_val_u32(g, "qwen35.ssm.time_step_rank",           2);
++    gguf_set_val_u32(g, "qwen35.ssm.group_count",              2);
++
++    gguf_set_val_u32(g, "qwen35.attention.indexer.head_count", IDX_HEADS);
++    gguf_set_val_u32(g, "qwen35.attention.indexer.key_length", IDX_DIM);
++    gguf_set_val_u32(g, "qwen35.attention.indexer.top_k",      top_k);
++    int32_t ratios[N_TRUNK + 1] = {};
++    for (const uint32_t il : QSA_LAYERS) {
++        ratios[il] = IDX_BLOCK;
++    }
++    gguf_set_arr_data(g, "qwen35.attention.compress_ratios", GGUF_TYPE_INT32, ratios, N_TRUNK + 1);
++
++    std::vector<std::string>  tokens;
++    std::vector<const char *> ptrs;
++    for (uint32_t i = 0; i < N_VOCAB; ++i) {
++        tokens.push_back("tok_" + std::to_string(i));
++    }
++    for (const auto & t : tokens) {
++        ptrs.push_back(t.c_str());
++    }
++    const std::vector<float> scores(N_VOCAB, 0.0f);
++    gguf_set_val_str (g, "tokenizer.ggml.model", "test");
++    gguf_set_arr_str (g, "tokenizer.ggml.tokens", ptrs.data(), ptrs.size());
++    gguf_set_arr_data(g, "tokenizer.ggml.scores", GGUF_TYPE_FLOAT32, scores.data(), scores.size());
++
++    return ctx;
++}
++
++static void set_tensor_data(ggml_tensor * tensor, void *) {
++    // seeded by the name, so that every run creates the same model
++    uint32_t seed = 2166136261u;
++    for (const char * c = tensor->name; *c; ++c) {
++        seed = (seed ^ (uint8_t) *c) * 16777619u;
++    }
++    std::mt19937 rng(seed);
++    std::normal_distribution<float> dist(0.0f, 0.1f);
++
++    std::vector<float> data(ggml_nelements(tensor));
++    for (float & v : data) {
++        v = dist(rng);
++    }
++    if (strstr(tensor->name, "indexer") && strstr(tensor->name, "norm")) {
++        for (float & v : data) {
++            v += 1.0f;
++        }
++    } else if (strstr(tensor->name, "ssm_a")) {
++        for (float & v : data) {
++            v = 0.5f + 0.1f*v;
++        }
++    }
++    assert(tensor->type == GGML_TYPE_F32);
++    ggml_backend_tensor_set(tensor, data.data(), 0, ggml_nbytes(tensor));
++}
++
++static ggml_backend_dev_t g_no_devices[1] = { nullptr };
++
++static llama_model_params cpu_params() {
++    llama_model_params params = llama_model_default_params();
++    params.devices      = g_no_devices;
++    params.n_gpu_layers = 0;
++    return params;
++}
++
++struct gguf_file {
++    ggml_context_ptr data;
++    gguf_context_ptr meta;
++
++    explicit gguf_file(const std::string & path) {
++        ggml_context * ctx = nullptr;
++        gguf_init_params params = { /*.no_alloc =*/ false, /*.ctx =*/ &ctx };
++        meta.reset(gguf_init_from_file(path.c_str(), params));
++        data.reset(ctx);
++        assert(meta);
++    }
++
++    // the tensors of the file; the data context holds one more, the blob they point into
++    std::vector<ggml_tensor *> tensors() const {
++        std::vector<ggml_tensor *> res;
++        for (int64_t i = 0; i < gguf_get_n_tensors(meta.get()); ++i) {
++            res.push_back(ggml_get_tensor(data.get(), gguf_get_tensor_name(meta.get(), i)));
++            assert(res.back());
++        }
++        return res;
++    }
++};
++
++static bool is_indexer(const char * name) {
++    return strstr(name, ".indexer.") != nullptr;
++}
++
++static void add_tensor(gguf_context * dst, ggml_tensor * t) {
++    gguf_add_tensor(dst, t);
++    gguf_set_tensor_data(dst, t->name, t->data);
++}
++
++// random weights from the library, under exactly the metadata above
++static void write_merged(uint32_t top_k, const std::string & path) {
++    const std::string saved = path + ".saved";
++    {
++        gguf_context_ptr hparams = make_hparams(top_k);
++        llama_model_params params = cpu_params();
++        params.load_mtp = true; // the file holds the NextN block too, as the published ones do
++        llama_model_ptr model(llama_model_init_from_user(hparams.get(), set_tensor_data, nullptr, params));
++        assert(model);
++        llama_model_save_to_file(model.get(), saved.c_str());
++    }
++    gguf_file src(saved);
++    gguf_context_ptr dst = make_hparams(top_k);
++    for (ggml_tensor * t : src.tensors()) {
++        add_tensor(dst.get(), t);
++    }
++    assert(gguf_write_to_file(dst.get(), path.c_str(), false));
++}
++
++// the merged model without its indexer, optionally also without the NextN block
++static void write_base(const std::string & merged, const std::string & path, bool drop_nextn) {
++    gguf_file src(merged);
++    gguf_context_ptr dst(gguf_init_empty());
++    gguf_set_kv(dst.get(), src.meta.get());
++    for (const char * key : { "qwen35.attention.indexer.head_count", "qwen35.attention.indexer.key_length",
++                              "qwen35.attention.indexer.top_k", "qwen35.attention.compress_ratios" }) {
++        gguf_remove_key(dst.get(), key);
++    }
++    if (drop_nextn) {
++        gguf_set_val_u32(dst.get(), "qwen35.block_count", N_TRUNK);
++        gguf_remove_key(dst.get(), "qwen35.nextn_predict_layers");
++    }
++    const std::string nextn = "blk." + std::to_string(N_TRUNK) + ".";
++    for (ggml_tensor * t : src.tensors()) {
++        if (is_indexer(t->name) || (drop_nextn && strncmp(t->name, nextn.c_str(), nextn.size()) == 0)) {
++            continue;
++        }
++        add_tensor(dst.get(), t);
++    }
++    assert(gguf_write_to_file(dst.get(), path.c_str(), false));
++}
++
++static void write_sidecar(const std::string & merged, const std::string & path,
++        const std::function<void(gguf_context *)> & edit = nullptr, const char * skip_tensor = nullptr) {
++    gguf_file src(merged);
++    gguf_context_ptr dst(gguf_init_empty());
++    gguf_context * g = dst.get();
++    gguf_set_val_str(g, "general.architecture", "qwen35");
++    gguf_set_val_str(g, "general.type",         "adapter");
++    gguf_set_val_str(g, "adapter.type",         "qsa_indexer");
++    for (const char * key : { "qwen35.attention.indexer.head_count", "qwen35.attention.indexer.key_length",
++                              "qwen35.attention.indexer.top_k" }) {
++        gguf_set_val_u32(g, key, gguf_get_val_u32(src.meta.get(), gguf_find_key(src.meta.get(), key)));
++    }
++    gguf_set_val_u32 (g, "qsa.block_size", IDX_BLOCK);
++    gguf_set_arr_data(g, "qsa.layers", GGUF_TYPE_UINT32, QSA_LAYERS.data(), QSA_LAYERS.size());
++    gguf_set_val_str (g, "qsa.indexer.version", "test");
++    gguf_set_val_str (g, "qsa.target.architecture", "qwen35");
++    gguf_set_val_u32 (g, "qsa.target.embedding_length", N_EMBD);
++    gguf_set_val_u32 (g, "qsa.target.n_layer_trunk", N_TRUNK);
++    if (edit) {
++        edit(g);
++    }
++    for (ggml_tensor * t : src.tensors()) {
++        if (is_indexer(t->name) && !(skip_tensor && strcmp(t->name, skip_tensor) == 0)) {
++            add_tensor(g, t);
++        }
++    }
++    assert(gguf_write_to_file(g, path.c_str(), false));
++}
++
++//
++// evaluation
++//
++
++static llama_model_ptr load(const std::string & path, const std::string & sidecar = "") {
++    llama_model_params params = cpu_params();
++    const char * sidecars[2] = { sidecar.c_str(), nullptr };
++    if (!sidecar.empty()) {
++        params.sidecar_paths = sidecars;
++    }
++    return llama_model_ptr(llama_model_load_from_file(path.c_str(), params));
++}
++
++static llama_context_ptr new_context(llama_model * model, bool embeddings_in = false) {
++    llama_context_params params = llama_context_default_params();
++    params.n_ctx           = N_CTX;
++    params.n_batch         = embeddings_in ? N_UB : N_CTX;
++    params.n_ubatch        = N_UB;
++    params.n_threads       = 2;
++    params.n_threads_batch = 2;
++    llama_context_ptr ctx(llama_init_from_model(model, params));
++    assert(ctx);
++    return ctx;
++}
++
++static std::vector<llama_token> make_tokens(int n) {
++    std::mt19937 rng(1234);
++    std::vector<llama_token> res(n);
++    for (auto & t : res) {
++        t = rng() % N_VOCAB;
++    }
++    return res;
++}
++
++static void process(llama_context * ctx, common_batch & batch, std::vector<float> & out) {
++    const int ret = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
++    assert(ret == 0);
++    for (int i = 0; i < batch.size(); ++i) {
++        const float * l = llama_get_logits_ith(ctx, i);
++        out.insert(out.end(), l, l + N_VOCAB);
++    }
++}
++
++// decodes tokens [begin, end) at their own positions and appends the logits of each
++static void decode(llama_context * ctx, const std::vector<llama_token> & tokens, int begin, int end, std::vector<float> & out) {
++    common_batch batch(ctx);
++    for (int i = begin; i < end; ++i) {
++        batch.add(tokens[i], i, 0, true);
++    }
++    process(ctx, batch, out);
++}
++
++static std::vector<float> run(llama_model * model, const std::vector<llama_token> & tokens) {
++    llama_context_ptr ctx = new_context(model);
++    std::vector<float> res;
++    decode(ctx.get(), tokens, 0, tokens.size(), res);
++    return res;
++}
++
++// token input replaced by embeddings, one ubatch per call
++static std::vector<float> run_embd(llama_model * model, const std::vector<float> & embd) {
++    llama_context_ptr ctx = new_context(model, true);
++    const int n = embd.size() / N_EMBD;
++    std::vector<float> res;
++    for (int begin = 0; begin < n; begin += N_UB) {
++        common_batch batch(ctx.get());
++        for (int i = begin; i < std::min<int>(begin + N_UB, n); ++i) {
++            const llama_pos pos[4] = { i, i, i, 0 }; // M-RoPE: one position per axis
++            batch.add_embd({ embd.data() + (size_t) i * N_EMBD, 1, N_EMBD }, pos, 0, true);
++        }
++        process(ctx.get(), batch, res);
++    }
++    return res;
++}
++
++static double max_diff(const std::vector<float> & a, const std::vector<float> & b) {
++    assert(a.size() == b.size());
++    double res = 0;
++    for (size_t i = 0; i < a.size(); ++i) {
++        assert(std::isfinite(a[i]) && std::isfinite(b[i]));
++        res = std::max(res, (double) std::fabs(a[i] - b[i]));
++    }
++    return res;
++}
++
++static bool same_bits(const std::vector<float> & a, const std::vector<float> & b) {
++    return a.size() == b.size() && memcmp(a.data(), b.data(), a.size()*sizeof(float)) == 0;
++}
++
++static void expect_load_error(const std::string & model, const std::string & sidecar, const char * message) {
++    g_log.clear();
++    assert(!load(model, sidecar));
++    if (g_log.find(message) == std::string::npos) {
++        fprintf(stderr, "expected an error containing '%s', got:\n%s\n", message, g_log.c_str());
++        assert(false);
++    }
++    printf("  refused: %s\n", message);
++}
++
++int main() {
++    setvbuf(stdout, nullptr, _IONBF, 0);
++    llama_log_set(log_callback, nullptr);
++    llama_backend_init();
++
++    const auto dir = std::filesystem::temp_directory_path() /
++        ("test-qsa-sidecar-" + std::to_string(std::random_device{}()));
++    std::filesystem::create_directories(dir);
++    const auto file = [&](const char * name) { return (dir / name).string(); };
++
++    const std::string merged  = file("merged.gguf");
++    const std::string base    = file("base.gguf");
++    const std::string base_nn = file("base-no-nextn.gguf");
++    const std::string sidecar = file("indexer.gguf");
++
++    // a budget of 4 blocks, far below the prompt
++    write_merged(4*IDX_BLOCK, merged);
++    write_base(merged, base, false);
++    write_base(merged, base_nn, true);
++    write_sidecar(merged, sidecar);
++
++    const std::vector<llama_token> tokens = make_tokens(150);
++
++    llama_model_ptr m_merged = load(merged);
++    llama_model_ptr m_side   = load(base, sidecar);
++    llama_model_ptr m_nn     = load(base_nn, sidecar);
++    llama_model_ptr m_dense  = load(base);
++    assert(m_merged && m_side && m_nn && m_dense);
++
++    const std::vector<float> l_merged = run(m_merged.get(), tokens);
++    const std::vector<float> l_dense  = run(m_dense.get(), tokens);
++
++    printf("sidecar against merged\n");
++    assert(same_bits(l_merged, run(m_side.get(), tokens)));
++    printf("base without the NextN block\n");
++    assert(same_bits(l_merged, run(m_nn.get(), tokens)));
++
++    printf("indexer in use: max logit difference to dense %g\n", max_diff(l_merged, l_dense));
++    assert(max_diff(l_merged, l_dense) > 1e-2);
++
++    {
++        // every block and the tail of every query fit the budget: the same tokens as dense attention
++        const std::string full = file("merged-full.gguf");
++        write_merged(1024, full);
++        llama_model_ptr m_full = load(full);
++        assert(m_full);
++        const double diff = max_diff(run(m_full.get(), tokens), l_dense);
++        printf("budget above the context: max logit difference to dense %g\n", diff);
++        assert(diff < 1e-3);
++    }
++
++    {
++        // a block completed by an earlier token of the same batch is pooled and selectable for the later ones, and
++        // the own block covers the tokens of the batch up to the query: any batch shape gives the logits of the
++        // whole-prompt run. Chunks of 3 tokens cross a block boundary in most batches
++        printf("batch shapes\n");
++        for (const int chunk : { 1, 3, 5 }) {
++            llama_context_ptr ctx = new_context(m_side.get());
++            std::vector<float> res;
++            for (int i = 0; i < (int) tokens.size(); i += chunk) {
++                decode(ctx.get(), tokens, i, std::min<int>(i + chunk, tokens.size()), res);
++            }
++            const double diff = max_diff(res, l_merged);
++            printf("  %d token(s) per decode: max logit difference to one batch %g\n", chunk, diff);
++            assert(diff < 1e-4);
++        }
++    }
++
++    {
++        // the way the server rolls back a hybrid model: the recurrent state from a checkpoint,
++        // the attention and indexer caches by removing the tail
++        printf("rollback to a checkpoint\n");
++        llama_context_ptr ctx = new_context(m_side.get());
++        std::vector<float> first;
++        decode(ctx.get(), tokens, 0, 70, first); // 70 is inside a block
++        std::vector<uint8_t> state(llama_state_seq_get_size_ext(ctx.get(), 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
++        assert(llama_state_seq_get_data_ext(ctx.get(), state.data(), state.size(), 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == state.size());
++        // continue with other tokens, so that stale pooled keys would show up
++        std::vector<llama_token> other = tokens;
++        for (size_t i = 70; i < other.size(); ++i) {
++            other[i] = (other[i] + 1) % N_VOCAB;
++        }
++        decode(ctx.get(), other, 70, 110, first);
++        assert(llama_state_seq_set_data_ext(ctx.get(), state.data(), state.size(), 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == state.size());
++        const bool removed = llama_memory_seq_rm(llama_get_memory(ctx.get()), 0, 70, -1);
++        assert(removed);
++        std::vector<float> again;
++        decode(ctx.get(), tokens, 70, 150, again);
++        const std::vector<float> ref(l_merged.begin() + 70*N_VOCAB, l_merged.end());
++        const double diff = max_diff(again, ref);
++        printf("  max logit difference after the rollback %g\n", diff);
++        assert(diff < 1e-3);
++    }
++
++    {
++        printf("state restore\n");
++        llama_context_ptr src = new_context(m_side.get());
++        std::vector<float> tmp;
++        decode(src.get(), tokens, 0, 99, tmp);
++        std::vector<uint8_t> state(llama_state_seq_get_size(src.get(), 0));
++        assert(llama_state_seq_get_data(src.get(), state.data(), state.size(), 0) == state.size());
++        llama_context_ptr dst = new_context(m_side.get());
++        assert(llama_state_seq_set_data(dst.get(), state.data(), state.size(), 0) == state.size());
++        std::vector<float> a;
++        std::vector<float> b;
++        decode(src.get(), tokens, 99, 150, a);
++        decode(dst.get(), tokens, 99, 150, b);
++        const double diff = max_diff(a, b);
++        printf("  max logit difference to the context that kept running %g\n", diff);
++        assert(diff < 1e-3);
++    }
++
++    {
++        printf("embedding input\n");
++        std::mt19937 rng(7);
++        std::normal_distribution<float> dist(0.0f, 0.1f);
++        std::vector<float> embd((size_t) 96 * N_EMBD);
++        for (float & v : embd) {
++            v = dist(rng);
++        }
++        const double diff = max_diff(run_embd(m_side.get(), embd), run_embd(m_dense.get(), embd));
++        printf("  max logit difference to dense %g\n", diff);
++        assert(diff < 1e-5);
++    }
++
++    printf("sidecars that do not fit\n");
++    expect_load_error(merged, sidecar, "is duplicated");
++    {
++        const std::string bad = file("bad.gguf");
++        write_sidecar(merged, bad, [](gguf_context * g) { gguf_set_val_u32(g, "qsa.target.embedding_length", N_EMBD*2); });
++        expect_load_error(base, bad, "made for embedding length");
++        write_sidecar(merged, bad, [](gguf_context * g) { gguf_set_val_u32(g, "qsa.target.n_layer_trunk", N_TRUNK + 1); });
++        expect_load_error(base, bad, "trunk layers");
++        write_sidecar(merged, bad, [](gguf_context * g) { gguf_set_val_str(g, "qsa.target.architecture", "qwen35moe"); });
++        expect_load_error(base, bad, "made for architecture");
++        write_sidecar(merged, bad, [](gguf_context * g) { gguf_set_val_u32(g, "qwen35.attention.indexer.key_length", IDX_DIM/2); });
++        expect_load_error(base, bad, "has shape");
++        write_sidecar(merged, bad, nullptr, "blk.7.indexer.k_norm.pre_weight");
++        expect_load_error(base, bad, "expected 10");
++        write_sidecar(merged, bad, [](gguf_context * g) { gguf_set_val_str(g, "adapter.type", "lora"); });
++        expect_load_error(base, bad, "unsupported adapter.type");
++        expect_load_error(base, base, "general.type");
++    }
++
++    m_merged.reset();
++    m_side.reset();
++    m_nn.reset();
++    m_dense.reset();
++    std::filesystem::remove_all(dir);
++    llama_backend_free();
++    printf("OK\n");
++    return 0;
++}
+-- 
+2.43.0
+
