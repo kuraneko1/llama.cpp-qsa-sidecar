@@ -1,0 +1,43 @@
+From 87ac7fb7dfa90c507fb96e19b1da7b004b43301f Mon Sep 17 00:00:00 2001
+From: kuraneko1 <98832587+kuraneko1@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 08:34:29 +0900
+Subject: [PATCH] qsa : avoid kv_rows CPU fallback on MTP contexts and
+ multi-token batches
+
+---
+ src/llama-context.cpp | 12 +++++++++++-
+ 1 file changed, 11 insertions(+), 1 deletion(-)
+
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 8afea773b..f334a42ce 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -369,7 +369,7 @@ llama_context::llama_context(
+ 
+         const char * LLAMA_KV_ROWS_DISABLE = getenv("LLAMA_KV_ROWS_DISABLE");
+         if (!LLAMA_KV_ROWS_DISABLE) {
+-            cparams.auto_fkvr = cparams.kv_unified || hparams.indexer_kpool_own_block;
++            cparams.auto_fkvr = cparams.kv_unified || (hparams.indexer_kpool_own_block && params.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT);
+         } else {
+             LLAMA_LOG_INFO("%s: LLAMA_KV_ROWS_DISABLE set, disabling kv_rows\n", __func__);
+             cparams.auto_fkvr = false;
+@@ -711,6 +711,16 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
+     if (cparams.auto_fkvr) {
+         cparams.fused_kv_rows = cparams.flash_attn;
+         resolve(llm_fused_op_flash_attn_kv_rows_probe, cparams.fused_kv_rows);
++        if (cparams.fused_kv_rows && cparams.kv_unified && cparams.n_ubatch >= 2) {
++            // kv_unified emits kv_rows for multi-token batches (prefill, verify, MTP catch-up) as well as
++            // single-token decode; disable if the backend only supports kv_rows for n_tokens_per_seq == 1.
++            static const llm_fused_op_probe llm_fused_op_flash_attn_kv_rows_batch_probe = {
++                /*.op               =*/ LLM_FUSED_OP_FLASH_ATTN_KV_ROWS,
++                /*.name             =*/ "Flash Attention over K/V rows (batch)",
++                /*.n_tokens_per_seq =*/ 2,
++            };
++            resolve(llm_fused_op_flash_attn_kv_rows_batch_probe, cparams.fused_kv_rows);
++        }
+         cparams.auto_fkvr = false;
+     }
+ 
+-- 
+2.43.0
+

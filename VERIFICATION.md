@@ -126,4 +126,13 @@ Converted from `dfly2-p6c-angelspec-v2` step 3100 (`best_tau = 3.99`) via `conve
 - **Long-context QSA + quantized KV (`prompt_n = 25,784`, `-c 40960 -ctk q8_0 -ctv q8_0`, Hadamard un-rotation)**:
   - `qsa_base`: `33.22 t/s`, needle `AURORA-9421` **PASS**.
   - `qsa_dfly2` (`n_max=3`): **`41.52 t/s` (1.25×)**, `tau = 2.46` (`114/228`), needle `AURORA-9421` **PASS**.
-- **Clean `git am`**: all 6 patches (`0001`–`0006`) apply cleanly to upstream `llama.cpp` `b13004` (`a105b1924`).
+## 9. QSA + MTP `kv_rows` CPU fallback fix (`0007`, V100 32 GB GPU 0)
+
+- **Root cause**: `cparams.auto_fkvr = cparams.kv_unified || hparams.indexer_kpool_own_block` enabled `fused_kv_rows` on `LLAMA_CONTEXT_TYPE_MTP` draft contexts (which do not use QSA), and `resolve_fused_ops` only probed `n_tokens_per_seq = 1`. On Volta (`sm_70`), `ggml_cuda_get_best_fattn_kernel` supports `kv_rows` only for `Q->ne[1] == 1`, silently falling back to CPU `FLASH_ATTN` on every prefill chunk (`bs=512`) and MTP catch-up batch (`bs=2..4`).
+- **Fix**: restrict `hparams.indexer_kpool_own_block` auto-enabling to `LLAMA_CONTEXT_TYPE_DEFAULT`, and probe `n_tokens_per_seq = 2` in `resolve_fused_ops` when `kv_unified` is active.
+- **Short-context (`-c 8192`, greedy, `max_tokens=256`, `n_max=3`)**:
+  - `math`: **`68.30 t/s`** (`tau=3.20`), `code`: **`62.56 t/s`** (`tau=2.94`), `ja`: **`55.26 t/s`** (`tau=2.59`) → avg **`62.04 t/s` (1.64×)** vs `37.83 t/s` QSA baseline (`54.17 t/s` DFly2 `n_max=2`).
+- **27k long-context (`prompt_n=27383`, `-c 40960 -ctk q8_0 -ctv q8_0`, `n_max=3`)**:
+  - Before `0007`: prefill `92.09 s` (`297 t/s`), eval `15.99 t/s` (`189.66 ms/rnd`), `CUDA_Host = 234.17 MiB`, `splits = 4 / 2`.
+  - After `0007`: prefill **`37.87 s`** (`723.1 t/s`), eval **`52.02 t/s` (1.57×)** (`58.28 ms/rnd`, `tau = 3.05`, `129/183`, needle `AURORA-9421` **PASS**), `CUDA_Host = 60.02 MiB`, `splits = 2`.
+- **Clean `git am`**: all 7 patches (`0001`–`0007`) apply cleanly to upstream `llama.cpp` `b13004` (`a105b1924`).

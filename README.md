@@ -26,6 +26,7 @@ Status: **QSA indexer + DFly2 drafter sidecars verified on V100 32 GB (all-7-arc
 | 0004 | `llama-bench : support --qsa-indexer sidecar option` — `--qsa-indexer` / `LLAMA_ARG_QSA_INDEXER` support in `llama-bench` (supports sweeping dense vs QSA in one run) |
 | 0005 | `qsa : use ggml_flash_attn_ext_rows (kv_rows) for single-token decode` — passes selected cells directly to `ggml_flash_attn_ext_rows` on all CUDA generations (including Volta `sm_70`), CPU, and Vulkan; +22.7% faster than dense at 64k on V100 |
 | 0006 | `dfly2 : add DFly2 drafter sidecar architecture and draft-dfly2 speculator` — `convert_dfly2_to_gguf.py`, `LLM_ARCH_DFLY2` (BF16/Q8_0/Q4_K_M), reduced 48k GPU LM head + token embeddings (`splits=1`), Hadamard un-rotation for quantized KV, and `--spec-type draft-dfly2` (auto-detected) |
+| 0007 | `qsa : avoid kv_rows CPU fallback on MTP contexts and multi-token batches` — stops MTP draft contexts from inheriting QSA `auto_fkvr` and probes multi-token `kv_rows` batch support when `kv_unified` is enabled (fixes 3.25× 27k MTP slowdown on Volta / pre-Turing GPUs) |
 
 37 files changed, +3712 / −356.
 
@@ -96,6 +97,7 @@ Details are in [VERIFICATION.md](VERIFICATION.md).
 | All-generation build (`sm_70`–`120a`, CUDA 12.9) | **Pass**: full 7-arch build completed with 0 non-deprecation warnings (`cuobjdump --list-elf` verified 153 ELFs each for `sm_70/75/80/86/89/90/120a`) |
 | Speed (V100 32 GB, `kv_rows` decode) | **Pass**: beats dense at 32k (`34.52` vs `33.04` t/s, **+4.5%**) and 64k (`33.56` vs `27.36` t/s, **+22.7%**) using only existing ggml ops; Turing+ & further indexer tuning tracked in #1 |
 | DFly2 drafter sidecar (`dfly2-p6c-Q4_K_M.gguf`, V100 GPU 0) | **Pass**: `splits = 1` (0 MiB CPU, 4.5–5.7 ms/draft), **+43% avg speedup** (`54.17` vs `37.83` t/s, up to `62.27` t/s on math), and **+25%** at 27k context with `-ctk q8_0 -ctv q8_0` (`41.52` vs `33.22` t/s, needle pass) |
+| QSA + MTP (`0007`, V100 GPU 0, `n_max=3`) | **Pass**: zero CPU attention fallback (`splits = 2`), **+64% avg speedup** short-context (`62.04` vs `37.83` t/s), and **+57%** at 27k context (`52.02` vs `33.22` t/s, prefill `37.87 s` vs `92.09 s` pre-fix, needle pass) |
 
 ## License and references
 
