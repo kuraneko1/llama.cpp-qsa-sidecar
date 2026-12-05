@@ -40,7 +40,9 @@ Works on both QSA and dense. Acceptance and speed on the RTX 4070 with partial o
 
 Rollback is bit-exact on both checkpoint and RS (`n_rs_seq=3`) paths. Occasional greedy divergence between plain and MTP (QSA en@178, QSA ja@144, dense ja@78) comes from batch-shape rounding in matmul/GDN crossing near-ties, as documented in `docs/qsa-sidecar.md` Limitations.
 
-## 4. KL / PPL vs dense (`llama-perplexity`, wikitext)
+## 4. Long-context quality: KL / PPL & Recall Grid: pass
+
+### KL / PPL vs dense (`llama-perplexity`, wikitext)
 
 | model | ctx | chunks | PPL dense | PPL QSA | PPL ratio | mean KLD | same top-1 |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -48,8 +50,24 @@ Rollback is bit-exact on both checkpoint and RS (`n_rs_seq=3`) paths. Occasional
 | merged (4070) | 16k | 2 | 5.505 | 5.276 | 0.958 | 0.0445 | 96.12% |
 | another revision + sidecar (V100) | 16k | 2 | 5.181 | 5.053 | 0.975 | 0.0216 | 97.05% |
 | another revision + sidecar (V100) | 32k | 1 | 6.003 | 6.010 | 1.001 | 0.0054 | 96.94% |
+| exact base + sidecar (V100 GPU 0) | 32k | 1 | 6.026 | 6.023 | 0.999 | 0.0058 | 96.58% |
 
-Exact-base 32k KL/PPL, larger chunk counts, diverse datasets, and 32k–128k recall grid are tracked in issue #9.
+### Long-context Recall Grid (V100 32 GB GPU 0, `-c 131072 -ctk q8_0 -ctv q8_0 -fa on`, WikiText haystack)
+
+Passkey extraction across 3 depths (10%, 50%, 90%) × 3 context lengths (`32,301` / `63,769` / `117,369` tokens), cold `cache_prompt=false`, greedy:
+
+| context | depth 10% | depth 50% | depth 90% | QSA sidecar time | dense time |
+|---|---|---|---|---:|---:|
+| 32k (`32,301` tok) | **PASS / PASS** | **PASS / PASS** | **PASS / PASS** | 44.2–45.1 s | 43.4–43.9 s |
+| 64k (`63,769` tok) | **PASS / PASS** | **PASS / PASS** | **PASS / PASS** | 102.8–104.7 s | 100.2–101.5 s |
+| 120k (`117,369` tok) | **PASS / PASS** | **PASS / PASS** | **PASS / PASS** | 239.7–240.7 s | 231.9–232.9 s |
+
+**9/9 (100%) PASS** for both `base-exact + qsa-indexer-v2.gguf` and dense (`24.0 GiB` VRAM on V100).
+
+### Multimodal (`llama-mtmd-cli`, V100 GPU 0, `mmproj-F16.gguf`)
+
+- Short prefix (< 2051 tokens before `<__media__>`): **bit-identical** output between dense and QSA sidecar.
+- Long prefix (> 3,000 tokens / 16,182 chars before `<__media__>`, with an early passkey `ORION-942` before the filler): **bit-identical** output between dense and QSA sidecar; both extracted the image text and early passkey accurately.
 
 ## 5. Regression and backend-ops: pass
 

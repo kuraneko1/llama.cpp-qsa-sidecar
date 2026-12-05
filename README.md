@@ -85,7 +85,10 @@ Details are in [VERIFICATION.md](VERIFICATION.md).
 | qwen4exp / dense qwen35 / qwen35moe unchanged | **Pass**: every node of the graph identical before and after |
 | test-backend-ops (builtin + realistic QSA inputs) | **Pass**: 3288/3288 builtin, sparse FA 50/50, mulmat-f32 322/322, `qsa_ops_check` FA/TOP_K/CPY all pass |
 | ctest (CPU) | 68/71; the 3 failures are environmental (missing git-lfs or torch) |
-| KL / PPL vs dense at 16k / 32k | 16k: KLD 0.0445 (exact base), 0.0216 (`1bce504d`); 32k: KLD 0.0054, PPL ratio 1.001 (`1bce504d`); recall grid & exact-base 32k tracked in #9 |
+| KL / PPL vs dense at 16k / 32k | **Pass**: 16k KLD 0.0445 (exact base), 0.0216 (`1bce504d`); 32k KLD 0.0058 / PPL ratio 0.9994 (exact base), 0.0054 / 1.001 (`1bce504d`) |
+| Long-context Recall Grid (32k / 64k / 120k × 10/50/90%) | **Pass**: 9/9 (100%) on both `base-exact + sidecar` and dense (V100 32 GB, `-c 131072 -ctk q8_0 -ctv q8_0`) |
+| Multimodal (`llama-mtmd-cli`, short & >3k-tok prefix) | **Pass**: bit-identical output between dense and QSA sidecar |
+| `llama-bench --qsa-indexer` | **Pass**: dense/QSA sweep verified on CPU and V100 GPU |
 | All-generation build (`sm_70`–`120a`) | **In progress** (#2): `sm_70` and `sm_89` confirmed; 7-arch full build pending |
 | Speed | V100 profiled (#1): QSA is 6–9% slower than dense (Volta lacks sparse-gather FA; +3.25 ms/tok indexer at 32k); Turing+ bench & universal speedups tracked in #1 |
 
