@@ -44,6 +44,8 @@ cmake --build build -j
 
 ## Usage
 
+Prebuilt sidecar weights (`qsa-indexer-v2.gguf` and the Phase 3 DFly2 drafter `dfly2-p6c-angelspec-v2`) are hosted at [higa2515/Qwen3.8-27B-QSA-DFly2](https://huggingface.co/higa2515/Qwen3.8-27B-QSA-DFly2).
+
 ```sh
 # Create a sidecar from a merged QSA GGUF (indexer tensors are copied byte for byte)
 python convert_qsa_indexer_to_gguf.py Qwen3.8-27B-QSA-Q4_K_M.gguf \
