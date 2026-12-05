@@ -108,3 +108,22 @@ On Volta, ggml's sparse-gather FA path (MMA f16) is not available, so FA runs fu
 - Native `sm_89` (CUDA 12.9): **pass**, zero warnings.
 - `sm_70` (V100): **pass**.
 - All 7 architectures (`70-real;75-real;80-real;86-real;89-real;90-real;120a-real`, CUDA 12.9, including patches 0001–0005): **pass**, zero non-deprecation warnings. `cuobjdump --list-elf libggml-cuda.so` (`184 MiB`) confirmed **153 ELFs** for every target (`sm_70`, `sm_75`, `sm_80`, `sm_86`, `sm_89`, `sm_90`, `sm_120a`).
+
+## 8. DFly2 drafter sidecar (`0006`, V100 32 GB GPU 0, `dfly2-p6c-Q4_K_M.gguf`)
+
+Converted from `dfly2-p6c-angelspec-v2` step 3100 (`best_tau = 3.99`) via `convert_dfly2_to_gguf.py` (BF16 4.10 GiB) and quantized with `llama-quantize` to `Q8_0` (2.18 GiB) and `Q4_K_M` (1.20 GiB), preserving `mask_emb`, all ZeroCenteredRMSNorm (`1 + w` folded), `inj.gate`, `inj.mask_gate`, `corr.block_gate_bias`, `conf.proj.*`, and `d2t` in F32/I32.
+
+- **Graph placement**: `splits = 1` (100% GPU, `0.00 MiB` on CPU; reduced 48,128-row target LM head + token embeddings built once on GPU at init; `4.54 ms/draft` at `n_max=2`, `5.68 ms/draft` at `n_max=3`, `8.20 ms/draft` at `n_max=6`).
+- **Short-context greedy A/B (`base-exact.gguf` + `qsa-indexer-v2.gguf`, `-ngl 99 -fa 1 -c 8192`)**:
+
+| prompt | QSA baseline (t/s) | QSA + DFly2 `n_max=3` (t/s) | QSA + DFly2 `n_max=2` (t/s) | `tau` (`n_max=3` / `2`) |
+|---|---:|---:|---:|---:|
+| math | 37.85 | **62.27** (1.65×) | **61.00** (1.61×) | 2.94 / 2.46 |
+| code | 37.79 | **52.82** (1.40×) | **54.86** (1.45×) | 2.49 / 2.23 |
+| ja | 37.85 | **42.23** (1.12×) | **46.65** (1.23×) | 1.97 / 1.87 |
+| **avg** | **37.83** | **52.44 (1.39×)** | **54.17 (1.43×)** | **2.47 / 2.19** |
+
+- **Long-context QSA + quantized KV (`prompt_n = 25,784`, `-c 40960 -ctk q8_0 -ctv q8_0`, Hadamard un-rotation)**:
+  - `qsa_base`: `33.22 t/s`, needle `AURORA-9421` **PASS**.
+  - `qsa_dfly2` (`n_max=3`): **`41.52 t/s` (1.25×)**, `tau = 2.46` (`114/228`), needle `AURORA-9421` **PASS**.
+- **Clean `git am`**: all 6 patches (`0001`–`0006`) apply cleanly to upstream `llama.cpp` `b13004` (`a105b1924`).

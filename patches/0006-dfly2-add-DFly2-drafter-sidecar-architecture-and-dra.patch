@@ -1,0 +1,2102 @@
+From 2fda9ea1d33c9450f2ebfeb18f33216265ea47bd Mon Sep 17 00:00:00 2001
+From: kuraneko1 <98832587+kuraneko1@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 07:58:15 +0900
+Subject: [PATCH] dfly2 : add DFly2 drafter sidecar architecture and
+ draft-dfly2 speculator
+
+- Add convert_dfly2_to_gguf.py (BF16/F32 GGUF export with ZeroCenteredRMSNorm 1+w fold, F32 sensitive tensors, I32 d2t)
+- Register LLM_ARCH_DFLY2 with full hparams/tensor loading, llama-quantize support (Q8_0, Q4_K_M), and GPU-only placement
+- Export target pre-output_norm final hidden state (t_layer_inp[n_layer]) in qwen35 and QSA selected cells per paired layer
+- Build reduced 48k target LM head and token embeddings on GPU once at init (eliminating CPU-GPU graph splits)
+- Implement single-graph DFly2 forward (5 paired layers sharing target KV with Hadamard un-rotation + in-graph AR IntraBlockCorrection + confidence head) using only existing ggml ops and F32 accumulation
+- Wire COMMON_SPECULATIVE_TYPE_DRAFT_DFLY2 (draft-dfly2, auto-detected from GGUF arch) in common/speculative.cpp
+---
+ common/common.h          |   4 +-
+ common/speculative.cpp   | 203 +++++++++++-
+ convert_dfly2_to_gguf.py | 244 ++++++++++++++
+ include/llama.h          |  18 +
+ src/llama-arch.cpp       |  56 ++++
+ src/llama-arch.h         |  34 ++
+ src/llama-context.cpp    | 184 ++++++++++-
+ src/llama-context.h      |  26 ++
+ src/llama-cparams.h      |   1 +
+ src/llama-graph.cpp      |   9 +
+ src/llama-graph.h        |  11 +
+ src/llama-hparams.h      |  11 +
+ src/llama-kv-cache.cpp   |   6 +
+ src/llama-kv-cache.h     |   2 +
+ src/llama-model.cpp      |  18 +
+ src/llama-quant.cpp      |   7 +
+ src/llama-vocab.cpp      |   4 +-
+ src/models/dfly2.cpp     | 694 +++++++++++++++++++++++++++++++++++++++
+ src/models/models.h      |  34 ++
+ src/models/qsa.cpp       |  37 +++
+ src/models/qwen35.cpp    |  12 +-
+ 21 files changed, 1606 insertions(+), 9 deletions(-)
+ create mode 100644 convert_dfly2_to_gguf.py
+ create mode 100644 src/models/dfly2.cpp
+
+diff --git a/common/common.h b/common/common.h
+index 59d8b0f7b..2eeb32ebe 100644
+--- a/common/common.h
++++ b/common/common.h
+@@ -182,6 +182,7 @@ enum common_speculative_type {
+     COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK,   // DSpark speculative decoding (DFlash + Markov head)
+     COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2,  // DFlash2 speculative decoding (DFlash + selector)
+     COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR, // LiliCorr speculative decoding (DFlash + scorer)
++    COMMON_SPECULATIVE_TYPE_DRAFT_DFLY2,    // DFly2 block-parallel drafter sharing target QSA KV cache
+     COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE,   // simple self-speculative decoding based on n-grams
+     COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K,    // self-speculative decoding with n-gram keys only
+     COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V,  // self-speculative decoding with n-gram keys and 4 m-gram values
+@@ -422,7 +423,8 @@ struct common_params_speculative {
+                    t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH  ||
+                    t == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK  ||
+                    t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 ||
+-                   t == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR;
++                   t == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR ||
++                   t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLY2;
+         });
+ 
+         return needs_rs_seq ? draft.n_max : 0u;
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index cd1596e0d..1eba275b2 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -78,6 +78,7 @@ const std::map<std::string, common_speculative_type> common_speculative_type_fro
+     {"draft-dspark",   COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK},
+     {"draft-dflash2",  COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2},
+     {"draft-lilicorr", COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR},
++    {"draft-dfly2",    COMMON_SPECULATIVE_TYPE_DRAFT_DFLY2},
+     {"ngram-simple",   COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE},
+     {"ngram-map-k",    COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K},
+     {"ngram-map-k4v",  COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V},
+@@ -2920,6 +2921,192 @@ std::string common_speculative_type_name_str(const std::vector<common_speculativ
+     return result;
+ }
+ 
++// DFly2: block-parallel drafter sharing target QSA paired-layer KV cache and reduced 48k LM head.
++struct common_speculative_impl_draft_dfly2 final : public common_speculative_impl {
++    common_params_speculative_draft params;
++
++    int32_t gamma    = 6;
++    int32_t n_embd   = 0;
++    int32_t n_paired = 0;
++    std::vector<int32_t> paired_layers;
++
++    common_batch batch;
++
++    // Per-sequence tracking of the last target decode batch rows so accept(n_accepted)
++    // maps directly to the accepted row in target's layer_inp_dev and qsa_sel_host.
++    std::vector<int32_t> last_batch_beg;
++    std::vector<int32_t> last_batch_end;
++    std::vector<int32_t> last_accepted_row;
++
++    common_speculative_impl_draft_dfly2(const common_params_speculative & params_in, uint32_t n_seq)
++        : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_DFLY2, n_seq, params_in.draft.n_max)
++        , params(params_in.draft)
++    {
++        auto * ctx_tgt = this->params.ctx_tgt;
++        auto * ctx_dft = this->params.ctx_dft;
++        GGML_ASSERT(ctx_tgt && ctx_dft && "DFly2 requires ctx_tgt and ctx_dft to be set");
++
++        const llama_model * model_tgt = llama_get_model(ctx_tgt);
++        const llama_model * model_dft = llama_get_model(ctx_dft);
++
++        n_embd = llama_model_n_embd(model_dft);
++
++        {
++            char buf[32] = {};
++            if (llama_model_meta_val_str(model_dft, "dfly2.gamma", buf, sizeof(buf)) >= 0) {
++                gamma = std::atoi(buf);
++            }
++        }
++        if (gamma <= 0 || gamma > 15) {
++            throw std::runtime_error(string_format("DFly2 invalid gamma=%d", gamma));
++        }
++
++        n_paired = llama_model_dfly2_paired_layers(model_dft, nullptr, 0);
++        if (n_paired <= 0) {
++            throw std::runtime_error("--spec-type draft-dfly2 requires a DFly2 draft model");
++        }
++        paired_layers.resize((size_t) n_paired);
++        llama_model_dfly2_paired_layers(model_dft, paired_layers.data(), n_paired);
++
++        if (this->params.n_max > gamma || this->params.n_min > gamma) {
++            LOG_WRN("%s: clamping DFly2 draft size (n_max=%d, n_min=%d) to gamma=%d\n",
++                    __func__, this->params.n_max, this->params.n_min, gamma);
++            this->params.n_max = std::min(this->params.n_max, gamma);
++            this->params.n_min = std::min(this->params.n_min, gamma);
++        }
++        this->n_max = this->params.n_max;
++
++        batch = common_batch(ctx_dft);
++
++        // Enable target pre-output_norm final hidden state on device (layer id == n_layer_tgt)
++        const uint32_t n_layer_tgt = (uint32_t) llama_model_n_layer(model_tgt);
++        llama_set_embeddings_layer_inp(ctx_tgt, n_layer_tgt, true);
++        llama_set_embeddings_layer_inp_dev(ctx_tgt, true);
++
++        // Enable QSA selected cell export on the paired target layers
++        for (int32_t il_tgt : paired_layers) {
++            if (il_tgt >= 0 && (uint32_t) il_tgt < n_layer_tgt) {
++                llama_set_output_qsa_sel(ctx_tgt, (uint32_t) il_tgt, true);
++            }
++        }
++
++        // Enable packed [tok_id, conf_prob] readback in ctx_dft's nextn embeddings
++        llama_set_embeddings_nextn(ctx_dft, true, /*masked=*/ false);
++
++        last_batch_beg.assign(n_seq, 0);
++        last_batch_end.assign(n_seq, 0);
++        last_accepted_row.assign(n_seq, 0);
++
++        LOG_INF("%s: adding speculative implementation 'draft-dfly2'\n", __func__);
++        LOG_INF("%s: - gamma=%d, n_max=%d, n_min=%d, p_min=%.2f, n_paired=%d\n",
++                __func__, gamma, this->params.n_max, this->params.n_min, this->params.p_min, n_paired);
++    }
++
++    void begin(llama_seq_id seq_id, const llama_tokens & /*prompt*/) override {
++        if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
++            return;
++        }
++    }
++
++    bool process(const common_batch & batch_in) override {
++        const int32_t n_tokens = batch_in.size();
++        if (n_tokens <= 0) {
++            return true;
++        }
++
++        std::vector<int32_t> beg(n_seq, -1);
++        std::vector<int32_t> end(n_seq, -1);
++        for (int32_t k = 0; k < n_tokens; ++k) {
++            const llama_seq_id seq_id = batch_in.tokens[k].seq_id;
++            if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
++                continue;
++            }
++            if (beg[seq_id] < 0) {
++                beg[seq_id] = k;
++            }
++            end[seq_id] = k;
++        }
++
++        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
++            if (beg[seq_id] >= 0) {
++                last_batch_beg[seq_id]    = beg[seq_id];
++                last_batch_end[seq_id]    = end[seq_id];
++                // Default to the last token in the batch (exact for prefill / single-token decode)
++                last_accepted_row[seq_id] = end[seq_id];
++            }
++        }
++        return true;
++    }
++
++    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool /*is_other*/) override {
++        if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
++            return;
++        }
++        // In a verify batch [anchor, d_0, ..., d_{k-1}], accepting n_accepted draft tokens
++        // means the next anchor was sampled from batch row (last_batch_beg + n_accepted).
++        const int32_t row = last_batch_beg[seq_id] + (int32_t) n_accepted;
++        last_accepted_row[seq_id] = std::min(row, last_batch_end[seq_id]);
++    }
++
++    void draft(common_speculative_draft_params_vec & dparams) override {
++        auto * ctx_dft = this->params.ctx_dft;
++
++        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
++            auto & dp = dparams[seq_id];
++            if (!dp.drafting) {
++                continue;
++            }
++
++            const int32_t n_draft_lim = dp.n_max >= 0 ? std::min(dp.n_max, params.n_max) : params.n_max;
++            const int32_t n_draft     = std::min(n_draft_lim, gamma);
++            if (n_draft <= 0 || n_draft < params.n_min) {
++                continue;
++            }
++
++            const int32_t row = last_accepted_row[seq_id];
++            llama_dfly2_set_step(ctx_dft, seq_id, dp.pos0, dp.id_last, row, row);
++
++            batch.clear();
++            for (int32_t i = 0; i < n_draft; ++i) {
++                const llama_pos p = dp.pos0 + i;
++                batch.add(0, p, seq_id, /*logits=*/ true);
++            }
++
++            const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
++            if (rc != 0) {
++                LOG_ERR("%s: DFly2 llama_process failed rc=%d (seq_id=%d, pos0=%d)\n",
++                        __func__, rc, (int) seq_id, (int) dp.pos0);
++                continue;
++            }
++
++            const float * packed = llama_get_embeddings_nextn(ctx_dft);
++            if (!packed) {
++                LOG_ERR("%s: DFly2 packed nextn embeddings missing\n", __func__);
++                continue;
++            }
++
++            auto & result = *dp.result;
++            result.clear();
++            result.reserve((size_t) n_draft);
++
++            for (int32_t s = 0; s < n_draft; ++s) {
++                const float * r   = packed + (size_t) s * (size_t) n_embd;
++                const llama_token tok = (llama_token) std::lround(r[0]);
++                const float conf      = r[1];
++
++                if (params.p_min > 0.0f && s >= params.n_min && conf < params.p_min) {
++                    break;
++                }
++                result.push_back(tok);
++            }
++
++            if ((int32_t) result.size() < params.n_min) {
++                result.clear();
++            }
++        }
++    }
++};
++
+ const char * common_speculative_all_types_str() {
+     static std::string all_types_str = []() {
+         std::vector<common_speculative_type> types;
+@@ -2942,6 +3129,7 @@ std::string common_speculative_type_to_str(common_speculative_type type) {
+         case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK:   return "draft-dspark";
+         case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2:  return "draft-dflash2";
+         case COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR: return "draft-lilicorr";
++        case COMMON_SPECULATIVE_TYPE_DRAFT_DFLY2:    return "draft-dfly2";
+         case COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE:   return "ngram-simple";
+         case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K:    return "ngram-map-k";
+         case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V:  return "ngram-map-k4v";
+@@ -2995,6 +3183,10 @@ std::vector<common_speculative_type> common_speculative_types_from_gguf(const st
+     }
+ 
+     const std::string arch = gguf_get_val_str(gguf_ctx.get(), arch_id);
++    if (arch == "dfly2") {
++        SPC_INF("auto-detected speculative type '%s' from the draft model metadata\n", "draft-dfly2");
++        return { COMMON_SPECULATIVE_TYPE_DRAFT_DFLY2 };
++    }
+     if (arch != "dflash") {
+         const uint32_t block_count = gguf_get_val_u32(gguf_ctx.get(), gguf_find_key(gguf_ctx.get(), (arch + ".block_count").c_str()));
+ 
+@@ -3033,6 +3225,7 @@ int32_t common_speculative_n_max(const common_params_speculative * spec) {
+             case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK:
+             case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2:
+             case COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR:
++            case COMMON_SPECULATIVE_TYPE_DRAFT_DFLY2:
+                 n_max = std::max(n_max, std::max(0, spec->draft.n_max));
+                 break;
+             case COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE:
+@@ -3208,7 +3401,8 @@ common_params common_base_params_to_speculative(const common_params & params) {
+             return t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH  ||
+                    t == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK  ||
+                    t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 ||
+-                   t == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR;
++                   t == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR ||
++                   t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLY2;
+         });
+     if (has_block_draft) {
+         // per-seq output positions: DFlash decodes anchor + n_max masks (n_max + 1); DSpark n_max -> +1 covers both
+@@ -3339,7 +3533,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
+         };
+ 
+         // when adding a new type - update here the logic above
+-        static_assert(COMMON_SPECULATIVE_TYPE_COUNT == 13);
++        static_assert(COMMON_SPECULATIVE_TYPE_COUNT == 14);
+ 
+         // this list here defines the priority of the speculators
+         // the one with highest priority are listed first
+@@ -3356,6 +3550,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
+         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK,   params.draft.ctx_dft != nullptr);
+         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2,  params.draft.ctx_dft != nullptr);
+         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR, params.draft.ctx_dft != nullptr);
++        add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_DFLY2,    params.draft.ctx_dft != nullptr);
+     }
+ 
+     std::vector<std::unique_ptr<common_speculative_impl>> impls = {};
+@@ -3376,6 +3571,10 @@ common_speculative * common_speculative_init(common_params_speculative & params,
+                 impls.push_back(std::make_unique<common_speculative_impl_draft_mtp>(config.params, n_seq));
+                 break;
+             }
++            case COMMON_SPECULATIVE_TYPE_DRAFT_DFLY2: {
++                impls.push_back(std::make_unique<common_speculative_impl_draft_dfly2>(config.params, n_seq));
++                break;
++            }
+             case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH:
+             case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK:
+             case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2:
+diff --git a/convert_dfly2_to_gguf.py b/convert_dfly2_to_gguf.py
+new file mode 100644
+index 000000000..3dca45987
+--- /dev/null
++++ b/convert_dfly2_to_gguf.py
+@@ -0,0 +1,244 @@
++#!/usr/bin/env python3
++"""Convert a DFly2 drafter checkpoint (.safetensors + config.json + draft_vocab) to GGUF.
++
++Follows LLAMACPP_SIDECAR_DESIGN.md §3.2 and §6 (N3, N4, N5):
++- ZeroCenteredRMSNorm weights are folded as F32(bf16(1.0 + bf16(w))) to match training numerics.
++- Gates, biases, mask_emb, confidence_head, and 1D tensors are stored in F32.
++- 2D projection matrices are stored in BF16 (default) or F32 (never FP16); use llama-quantize for Q8_0 / Q4_K.
++- Draft vocabulary mapping (draft_vocab_48k_v2.txt) is stored as I32 tensor `d2t`.
++"""
++
++from __future__ import annotations
++
++import argparse
++import hashlib
++import json
++import sys
++from pathlib import Path
++
++import numpy as np
++import torch
++from safetensors.torch import load_file
++
++sys.path.insert(0, str(Path(__file__).resolve().parent / "gguf-py"))
++import gguf  # noqa: E402
++
++
++NORM_SUFFIXES = (
++    "inj_norm_emb.weight",
++    "inj_norm_hid.weight",
++    "input_layernorm.weight",
++    "post_attention_layernorm.weight",
++    "q_norm.weight",
++    "k_norm.weight",
++    "norm_h.weight",
++    "norm_e.weight",
++    "k_blk_norm.weight",
++)
++
++FORCE_F32_NAMES = {
++    "mask_emb",
++    "inj_gate",
++    "inj_mask_gate",
++    "correction.block_gate_bias",
++    "confidence_head.proj.weight",
++    "confidence_head.proj.bias",
++}
++
++
++def map_tensor_name(src: str) -> str:
++    direct = {
++        "mask_emb": "mask_emb",
++        "inj_norm_emb.weight": "inj.norm_emb.weight",
++        "inj_norm_hid.weight": "inj.norm_hid.weight",
++        "inj_proj.weight": "inj.proj.weight",
++        "inj_gate": "inj.gate",
++        "inj_mask_gate": "inj.mask_gate",
++        "correction.norm_h.weight": "corr.norm_h.weight",
++        "correction.norm_e.weight": "corr.norm_e.weight",
++        "correction.swiglu_gate.weight": "corr.swiglu_gate.weight",
++        "correction.swiglu_up.weight": "corr.swiglu_up.weight",
++        "correction.swiglu_down.weight": "corr.swiglu_down.weight",
++        "correction.q_proj.weight": "corr.q_proj.weight",
++        "correction.q_norm.weight": "corr.q_norm.weight",
++        "correction.k_blk_proj.weight": "corr.k_blk_proj.weight",
++        "correction.v_blk_proj.weight": "corr.v_blk_proj.weight",
++        "correction.k_blk_norm.weight": "corr.k_blk_norm.weight",
++        "correction.block_gate.weight": "corr.block_gate.weight",
++        "correction.block_gate_bias": "corr.block_gate_bias",
++        "correction.o_proj.weight": "corr.o_proj.weight",
++        "confidence_head.proj.weight": "conf.proj.weight",
++        "confidence_head.proj.bias": "conf.proj.bias",
++    }
++    if src in direct:
++        return direct[src]
++
++    if src.startswith("layers."):
++        parts = src.split(".", 2)
++        idx = parts[1]
++        rest = parts[2]
++        layer_map = {
++            "input_layernorm.weight": f"blk.{idx}.attn_norm.weight",
++            "post_attention_layernorm.weight": f"blk.{idx}.ffn_norm.weight",
++            "self_attn.q_proj.weight": f"blk.{idx}.attn_q.weight",
++            "self_attn.k_proj.weight": f"blk.{idx}.attn_k.weight",
++            "self_attn.v_proj.weight": f"blk.{idx}.attn_v.weight",
++            "self_attn.o_proj.weight": f"blk.{idx}.attn_output.weight",
++            "self_attn.q_norm.weight": f"blk.{idx}.attn_q_norm.weight",
++            "self_attn.k_norm.weight": f"blk.{idx}.attn_k_norm.weight",
++            "mlp.gate_proj.weight": f"blk.{idx}.ffn_gate.weight",
++            "mlp.up_proj.weight": f"blk.{idx}.ffn_up.weight",
++            "mlp.down_proj.weight": f"blk.{idx}.ffn_down.weight",
++        }
++        if rest in layer_map:
++            return layer_map[rest]
++
++    raise ValueError(f"Unmapped DFly2 tensor name: {src}")
++
++
++def fold_zero_centered_rms_norm_bf16(w: torch.Tensor) -> np.ndarray:
++    """Compute F32(bf16(1.0 + bf16(w))) to match ZeroCenteredRMSNorm in BF16 training."""
++    w_bf16 = w.to(torch.bfloat16)
++    folded = (torch.tensor(1.0, dtype=torch.bfloat16) + w_bf16).to(torch.float32)
++    return folded.contiguous().numpy()
++
++
++def sha256_file(path: Path) -> str:
++    h = hashlib.sha256()
++    with path.open("rb") as f:
++        for chunk in iter(lambda: f.read(1 << 20), b""):
++            h.update(chunk)
++    return h.hexdigest()
++
++
++def main() -> None:
++    ap = argparse.ArgumentParser(description="Convert DFly2 safetensors checkpoint to GGUF")
++    ap.add_argument("checkpoint", type=Path, help="Path to best.safetensors or run directory")
++    ap.add_argument("--config", type=Path, default=None, help="Path to config.json (default: sibling of checkpoint)")
++    ap.add_argument("--draft-vocab", type=Path, required=True, help="Path to draft_vocab_48k_v2.txt")
++    ap.add_argument("--outfile", type=Path, required=True, help="Output .gguf path")
++    ap.add_argument("--outtype", choices=("bf16", "f32"), default="bf16", help="2D matrix storage type (default: bf16)")
++    ap.add_argument("--target-arch", default="qwen35")
++    ap.add_argument("--target-vocab-size", type=int, default=248320)
++    ap.add_argument("--context-length", type=int, default=262144)
++    ap.add_argument("--rope-freq-base", type=float, default=10000000.0)
++    ap.add_argument("--source-run", default=None)
++    ap.add_argument("--source-step", type=int, default=None)
++    args = ap.parse_args()
++
++    ckpt_path = args.checkpoint
++    if ckpt_path.is_dir():
++        ckpt_path = ckpt_path / "best.safetensors"
++    if not ckpt_path.is_file():
++        raise FileNotFoundError(f"Checkpoint not found: {ckpt_path}")
++
++    cfg_path = args.config or (ckpt_path.parent / "config.json")
++    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
++
++    manifest_path = ckpt_path.parent / "manifest.json"
++    manifest = json.loads(manifest_path.read_text(encoding="utf-8")) if manifest_path.is_file() else {}
++    summary = manifest.get("summary", {})
++
++    d2t_ids = [int(line.strip()) for line in args.draft_vocab.read_text(encoding="utf-8").splitlines() if line.strip()]
++    d2t_arr = np.array(d2t_ids, dtype=np.int32)
++    if len(d2t_arr) == 0:
++        raise ValueError(f"Empty draft vocab file: {args.draft_vocab}")
++    if int(d2t_arr.min()) < 0 or int(d2t_arr.max()) >= args.target_vocab_size:
++        raise ValueError(f"d2t token IDs out of target vocab range [0, {args.target_vocab_size})")
++
++    paired_layers = [int(x) for x in cfg["paired_layers"]]
++    n_layers = len(paired_layers)
++    hidden_size = int(cfg["hidden_size"])
++    intermediate_size = int(cfg["intermediate_size"])
++    n_head = int(cfg["num_attention_heads"])
++    n_head_kv = int(cfg["num_key_value_heads"])
++    head_dim = int(cfg["head_dim"])
++    rope_dim = int(cfg["rope_dim"])
++    rms_eps = float(cfg.get("rms_norm_eps", 1e-6))
++    gamma = int(cfg["gamma"])
++    causal_attn = bool(cfg.get("causal_attn", True))
++    corr_layer = int(cfg.get("context_corr_layer_idx", n_layers - 1))
++    fusion_mode = str(cfg.get("mtp_fusion_mode", "broadcast"))
++    output_gate = bool(cfg.get("attn_output_gate", True))
++    conf_enabled = bool(cfg.get("enable_confidence_head", False))
++    conf_semantics = str(cfg.get("confidence_semantics", "conditional"))
++    source_run = args.source_run or str(summary.get("run_id", ckpt_path.parent.name))
++    source_step = args.source_step if args.source_step is not None else int(summary.get("best_step", summary.get("completed_step", 0)))
++    source_sha256 = sha256_file(ckpt_path)
++
++    writer = gguf.GGUFWriter(str(args.outfile), arch="dfly2")
++    writer.add_type(gguf.GGUFType.MODEL)
++    writer.add_name(f"DFly2-{source_run}")
++    writer.add_file_type(gguf.LlamaFileType.MOSTLY_BF16 if args.outtype == "bf16" else gguf.LlamaFileType.ALL_F32)
++
++    # Standard llama.cpp hparams keys for dfly2
++    writer.add_context_length(args.context_length)
++    writer.add_block_count(n_layers)
++    writer.add_embedding_length(hidden_size)
++    writer.add_feed_forward_length(intermediate_size)
++    writer.add_head_count(n_head)
++    writer.add_head_count_kv(n_head_kv)
++    writer.add_key_length(head_dim)
++    writer.add_value_length(head_dim)
++    writer.add_rope_dimension_count(rope_dim)
++    writer.add_rope_freq_base(args.rope_freq_base)
++    writer.add_layer_norm_rms_eps(rms_eps)
++    writer.add_vocab_size(len(d2t_arr))
++    writer.add_tokenizer_model("no_vocab")
++
++    # DFly2-specific metadata (§3.2)
++    writer.add_array("dfly2.paired_layers", paired_layers)
++    writer.add_uint32("dfly2.gamma", gamma)
++    writer.add_bool("dfly2.causal_attn", causal_attn)
++    writer.add_uint32("dfly2.context_corr_layer", corr_layer)
++    writer.add_string("dfly2.fusion_mode", fusion_mode)
++    writer.add_bool("dfly2.attention.output_gate", output_gate)
++    writer.add_bool("dfly2.confidence.enabled", conf_enabled)
++    writer.add_string("dfly2.confidence.semantics", conf_semantics)
++    writer.add_string("dfly2.confidence.input_norm", "l2" if conf_enabled else "none")
++    writer.add_uint32("dfly2.draft_vocab_size", len(d2t_arr))
++
++    writer.add_string("dfly2.target.architecture", args.target_arch)
++    writer.add_uint32("dfly2.target.embedding_length", hidden_size)
++    writer.add_uint32("dfly2.target.vocab_size", args.target_vocab_size)
++
++    writer.add_string("dfly2.source.run", source_run)
++    writer.add_uint32("dfly2.source.step", source_step)
++    writer.add_string("dfly2.source.sha256", source_sha256)
++
++    tensors = load_file(str(ckpt_path), device="cpu")
++    print(f"Loaded {len(tensors)} tensors from {ckpt_path} (sha256={source_sha256[:12]}...)")
++
++    for src_name in sorted(tensors.keys()):
++        dst_name = map_tensor_name(src_name)
++        t = tensors[src_name]
++
++        if any(src_name.endswith(suf) for suf in NORM_SUFFIXES):
++            arr = fold_zero_centered_rms_norm_bf16(t)
++            qtype = gguf.GGMLQuantizationType.F32
++        elif src_name in FORCE_F32_NAMES or t.ndim == 1:
++            arr = t.to(torch.float32).contiguous().numpy()
++            qtype = gguf.GGMLQuantizationType.F32
++        elif args.outtype == "bf16":
++            # Raw BF16 bytes (uint16 view) for gguf.GGMLQuantizationType.BF16
++            arr = t.to(torch.bfloat16).contiguous().view(torch.uint16).numpy()
++            qtype = gguf.GGMLQuantizationType.BF16
++        else:
++            arr = t.to(torch.float32).contiguous().numpy()
++            qtype = gguf.GGMLQuantizationType.F32
++
++        writer.add_tensor(dst_name, arr, raw_dtype=qtype)
++
++    # Draft-to-target vocab table
++    writer.add_tensor("d2t", d2t_arr, raw_dtype=gguf.GGMLQuantizationType.I32)
++
++    args.outfile.parent.mkdir(parents=True, exist_ok=True)
++    writer.write_header_to_file()
++    writer.write_kv_data_to_file()
++    writer.write_tensors_to_file()
++    writer.close()
++    print(f"Wrote {args.outfile} ({args.outfile.stat().st_size:,} bytes, {len(tensors) + 1} tensors)")
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/include/llama.h b/include/llama.h
+index e20ec9732..e457a1306 100644
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -1213,6 +1213,24 @@ extern "C" {
+     // Row r holds the token at batch index r, layers in ascending layer id order.
+     LLAMA_API void llama_set_embeddings_layer_inp_dev(struct llama_context * ctx, bool value);
+ 
++    // Export QSA selected cell indices [n_sel, n_tokens] (-1 for invalid) for layer lid (used by DFly2 drafter).
++    LLAMA_API void llama_set_output_qsa_sel(struct llama_context * ctx, uint32_t lid, bool value);
++
++    // Configure per-step inputs for a DFly2 drafter context before llama_decode().
++    LLAMA_API void llama_dfly2_set_step(
++            struct llama_context * ctx,
++                    llama_seq_id   seq_id,
++                       llama_pos   pos_anchor,
++                     llama_token   anchor_tok,
++                         int32_t   h_prev_row,
++                         int32_t   qsa_sel_row);
++
++    // Return the number of DFly2 paired target layers (0 if not a DFly2 model), optionally copying them to `out`.
++    LLAMA_API int32_t llama_model_dfly2_paired_layers(
++            const struct llama_model * model,
++                             int32_t * out,
++                             int32_t   max_n);
++
+     // Whether decode accepts entries added with llama_batch_ext_add_embd_row()
+     // (needs a DFlash/DSpark decoder context whose ctx_other has a layer input device buffer).
+     LLAMA_API bool llama_supports_embd_row(const struct llama_context * ctx);
+diff --git a/src/llama-arch.cpp b/src/llama-arch.cpp
+index 7ce297e19..6dd8dc791 100644
+--- a/src/llama-arch.cpp
++++ b/src/llama-arch.cpp
+@@ -161,6 +161,7 @@ static const std::map<llm_arch, const char *> LLM_ARCH_NAMES = {
+     { LLM_ARCH_MISTRAL3,         "mistral3"         },
+     { LLM_ARCH_EAGLE3,           "eagle3"           },
+     { LLM_ARCH_DFLASH,           "dflash"           },
++    { LLM_ARCH_DFLY2,            "dfly2"            },
+     { LLM_ARCH_MISTRAL4,         "mistral4"         },
+     { LLM_ARCH_MISTRAL_LARGE4,   "mistral-large4"   },
+     { LLM_ARCH_PADDLEOCR,        "paddleocr"        },
+@@ -460,6 +461,19 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
+     { LLM_KV_DFLASH_SELECTOR_RANK,                     "%s.selector_rank"                     },
+     { LLM_KV_DFLASH_SELECTOR_TOP_K,                    "%s.selector_top_k"                    },
+     { LLM_KV_DFLASH_SELECTOR_SOFTCAP_AFTER_CORRECTION, "%s.selector_softcap_after_correction" },
++    { LLM_KV_DFLY2_PAIRED_LAYERS,                      "%s.paired_layers"                     },
++    { LLM_KV_DFLY2_GAMMA,                              "%s.gamma"                             },
++    { LLM_KV_DFLY2_CAUSAL_ATTN,                        "%s.causal_attn"                       },
++    { LLM_KV_DFLY2_CONTEXT_CORR_LAYER,                 "%s.context_corr_layer"                },
++    { LLM_KV_DFLY2_FUSION_MODE,                        "%s.fusion_mode"                       },
++    { LLM_KV_DFLY2_ATTENTION_OUTPUT_GATE,              "%s.attention.output_gate"             },
++    { LLM_KV_DFLY2_CONFIDENCE_ENABLED,                 "%s.confidence.enabled"                },
++    { LLM_KV_DFLY2_CONFIDENCE_SEMANTICS,               "%s.confidence.semantics"              },
++    { LLM_KV_DFLY2_CONFIDENCE_INPUT_NORM,              "%s.confidence.input_norm"             },
++    { LLM_KV_DFLY2_DRAFT_VOCAB_SIZE,                   "%s.draft_vocab_size"                  },
++    { LLM_KV_DFLY2_TARGET_ARCHITECTURE,                "%s.target.architecture"               },
++    { LLM_KV_DFLY2_TARGET_EMBEDDING_LENGTH,            "%s.target.embedding_length"           },
++    { LLM_KV_DFLY2_TARGET_VOCAB_SIZE,                  "%s.target.vocab_size"                 },
+     { LLM_KV_DFLASH_HAS_MARKOV_CONTEXT,                "%s.has_markov_context"                },
+ 
+     { LLM_KV_LILICORR_HIDDEN_SIZE,       "lilicorr.hidden_size"      },
+@@ -920,6 +934,26 @@ static const std::map<llm_tensor, const char *> LLM_TENSOR_NAMES = {
+     { LLM_TENSOR_MASKED_EMBD_ORDERING,                   "masked_embd_ordering" },
+     { LLM_TENSOR_FC,                                     "fc" },
+     { LLM_TENSOR_D2T,                                    "d2t" },
++    { LLM_TENSOR_DFLY2_MASK_EMB,                         "mask_emb" },
++    { LLM_TENSOR_DFLY2_INJ_NORM_EMB,                     "inj.norm_emb" },
++    { LLM_TENSOR_DFLY2_INJ_NORM_HID,                     "inj.norm_hid" },
++    { LLM_TENSOR_DFLY2_INJ_PROJ,                         "inj.proj" },
++    { LLM_TENSOR_DFLY2_INJ_GATE,                         "inj.gate" },
++    { LLM_TENSOR_DFLY2_INJ_MASK_GATE,                    "inj.mask_gate" },
++    { LLM_TENSOR_DFLY2_CORR_NORM_H,                      "corr.norm_h" },
++    { LLM_TENSOR_DFLY2_CORR_NORM_E,                      "corr.norm_e" },
++    { LLM_TENSOR_DFLY2_CORR_SWIGLU_GATE,                 "corr.swiglu_gate" },
++    { LLM_TENSOR_DFLY2_CORR_SWIGLU_UP,                   "corr.swiglu_up" },
++    { LLM_TENSOR_DFLY2_CORR_SWIGLU_DOWN,                 "corr.swiglu_down" },
++    { LLM_TENSOR_DFLY2_CORR_Q_PROJ,                      "corr.q_proj" },
++    { LLM_TENSOR_DFLY2_CORR_Q_NORM,                      "corr.q_norm" },
++    { LLM_TENSOR_DFLY2_CORR_K_BLK_PROJ,                  "corr.k_blk_proj" },
++    { LLM_TENSOR_DFLY2_CORR_V_BLK_PROJ,                  "corr.v_blk_proj" },
++    { LLM_TENSOR_DFLY2_CORR_K_BLK_NORM,                  "corr.k_blk_norm" },
++    { LLM_TENSOR_DFLY2_CORR_BLOCK_GATE,                  "corr.block_gate" },
++    { LLM_TENSOR_DFLY2_CORR_BLOCK_GATE_BIAS,             "corr.block_gate_bias" },
++    { LLM_TENSOR_DFLY2_CORR_O_PROJ,                      "corr.o_proj" },
++    { LLM_TENSOR_DFLY2_CONF_PROJ,                        "conf.proj" },
+     { LLM_TENSOR_DSPARK_MARKOV_W1,                       "markov_w1" },
+     { LLM_TENSOR_DSPARK_MARKOV_W2,                       "markov_w2" },
+     { LLM_TENSOR_DSPARK_CONF_PROJ,                       "conf_proj" },
+@@ -1361,6 +1395,27 @@ static const std::map<llm_tensor, llm_tensor_info> LLM_TENSOR_INFOS = {
+     // eagle3
+     {LLM_TENSOR_FC,                         {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
+     {LLM_TENSOR_D2T,                        {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_SET_ROWS}},
++    // dfly2
++    {LLM_TENSOR_DFLY2_MASK_EMB,             {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_ADD}},
++    {LLM_TENSOR_DFLY2_INJ_NORM_EMB,         {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL}},
++    {LLM_TENSOR_DFLY2_INJ_NORM_HID,         {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL}},
++    {LLM_TENSOR_DFLY2_INJ_PROJ,             {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_DFLY2_INJ_GATE,             {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL}},
++    {LLM_TENSOR_DFLY2_INJ_MASK_GATE,        {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL}},
++    {LLM_TENSOR_DFLY2_CORR_NORM_H,          {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL}},
++    {LLM_TENSOR_DFLY2_CORR_NORM_E,          {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL}},
++    {LLM_TENSOR_DFLY2_CORR_SWIGLU_GATE,     {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_DFLY2_CORR_SWIGLU_UP,       {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_DFLY2_CORR_SWIGLU_DOWN,     {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_DFLY2_CORR_Q_PROJ,          {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_DFLY2_CORR_Q_NORM,          {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL}},
++    {LLM_TENSOR_DFLY2_CORR_K_BLK_PROJ,      {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_DFLY2_CORR_V_BLK_PROJ,      {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_DFLY2_CORR_K_BLK_NORM,      {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL}},
++    {LLM_TENSOR_DFLY2_CORR_BLOCK_GATE,      {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_DFLY2_CORR_BLOCK_GATE_BIAS, {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_ADD}},
++    {LLM_TENSOR_DFLY2_CORR_O_PROJ,          {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_DFLY2_CONF_PROJ,            {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
+     // dspark
+     {LLM_TENSOR_DSPARK_MARKOV_W1,           {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_GET_ROWS}},
+     {LLM_TENSOR_DSPARK_MARKOV_W2,           {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
+@@ -1575,6 +1630,7 @@ bool llm_arch_supports_mixed_batch(const llm_arch & arch) {
+         case LLM_ARCH_GRANITE_SWITCH:
+         case LLM_ARCH_EAGLE3:
+         case LLM_ARCH_DFLASH:
++        case LLM_ARCH_DFLY2:
+         case LLM_ARCH_GEMMA4_ASSISTANT:
+         case LLM_ARCH_LIMITE:
+         case LLM_ARCH_INKLING2:
+diff --git a/src/llama-arch.h b/src/llama-arch.h
+index 9e7eb99aa..a5fdd0e08 100644
+--- a/src/llama-arch.h
++++ b/src/llama-arch.h
+@@ -178,6 +178,7 @@ enum llm_arch {
+     LLM_ARCH_EAGLE3,
+     LLM_ARCH_MINIMAX_M3,
+     LLM_ARCH_DFLASH,
++    LLM_ARCH_DFLY2,
+     LLM_ARCH_NANBEIGE,
+     LLM_ARCH_QWEN3TTS,
+     LLM_ARCH_POCKETTTS,
+@@ -507,6 +508,19 @@ enum llm_kv {
+     LLM_KV_DFLASH_SELECTOR_TOP_K,
+     LLM_KV_DFLASH_SELECTOR_SOFTCAP_AFTER_CORRECTION,
+     LLM_KV_DFLASH_HAS_MARKOV_CONTEXT,
++    LLM_KV_DFLY2_PAIRED_LAYERS,
++    LLM_KV_DFLY2_GAMMA,
++    LLM_KV_DFLY2_CAUSAL_ATTN,
++    LLM_KV_DFLY2_CONTEXT_CORR_LAYER,
++    LLM_KV_DFLY2_FUSION_MODE,
++    LLM_KV_DFLY2_ATTENTION_OUTPUT_GATE,
++    LLM_KV_DFLY2_CONFIDENCE_ENABLED,
++    LLM_KV_DFLY2_CONFIDENCE_SEMANTICS,
++    LLM_KV_DFLY2_CONFIDENCE_INPUT_NORM,
++    LLM_KV_DFLY2_DRAFT_VOCAB_SIZE,
++    LLM_KV_DFLY2_TARGET_ARCHITECTURE,
++    LLM_KV_DFLY2_TARGET_EMBEDDING_LENGTH,
++    LLM_KV_DFLY2_TARGET_VOCAB_SIZE,
+     LLM_KV_LILICORR_HIDDEN_SIZE,
+     LLM_KV_LILICORR_CANDIDATE_TOPK,
+     LLM_KV_LILICORR_NUM_HEADS,
+@@ -923,6 +937,26 @@ enum llm_tensor {
+     LLM_TENSOR_HRM_Z_L_INIT,
+     LLM_TENSOR_FC,
+     LLM_TENSOR_D2T,
++    LLM_TENSOR_DFLY2_MASK_EMB,
++    LLM_TENSOR_DFLY2_INJ_NORM_EMB,
++    LLM_TENSOR_DFLY2_INJ_NORM_HID,
++    LLM_TENSOR_DFLY2_INJ_PROJ,
++    LLM_TENSOR_DFLY2_INJ_GATE,
++    LLM_TENSOR_DFLY2_INJ_MASK_GATE,
++    LLM_TENSOR_DFLY2_CORR_NORM_H,
++    LLM_TENSOR_DFLY2_CORR_NORM_E,
++    LLM_TENSOR_DFLY2_CORR_SWIGLU_GATE,
++    LLM_TENSOR_DFLY2_CORR_SWIGLU_UP,
++    LLM_TENSOR_DFLY2_CORR_SWIGLU_DOWN,
++    LLM_TENSOR_DFLY2_CORR_Q_PROJ,
++    LLM_TENSOR_DFLY2_CORR_Q_NORM,
++    LLM_TENSOR_DFLY2_CORR_K_BLK_PROJ,
++    LLM_TENSOR_DFLY2_CORR_V_BLK_PROJ,
++    LLM_TENSOR_DFLY2_CORR_K_BLK_NORM,
++    LLM_TENSOR_DFLY2_CORR_BLOCK_GATE,
++    LLM_TENSOR_DFLY2_CORR_BLOCK_GATE_BIAS,
++    LLM_TENSOR_DFLY2_CORR_O_PROJ,
++    LLM_TENSOR_DFLY2_CONF_PROJ,
+     LLM_TENSOR_DSPARK_MARKOV_W1,
+     LLM_TENSOR_DSPARK_MARKOV_W2,
+     LLM_TENSOR_DSPARK_CONF_PROJ,
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 5fa187105..8afea773b 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -9,6 +9,7 @@
+ #include "llama-memory.h"
+ #include "llama-mmap.h"
+ #include "llama-model.h"
++#include "models/models.h"
+ #include "llama-moe-cache.h"
+ #include "llama-ext.h"
+ #include "llama-sampler.h"
+@@ -217,6 +218,12 @@ llama_context::llama_context(
+     cparams.ctx_state_src            = nullptr;
+     embd_layer_inp.resize(hparams.n_layer() + 1);
+ 
++    cparams.output_qsa_sel.resize(hparams.n_layer(), false);
++    qsa_sel_host.resize(hparams.n_layer());
++    qsa_sel_n_sel.resize(hparams.n_layer(), 0);
++    qsa_sel_n_rows.resize(hparams.n_layer(), 0);
++    qsa_sel_row_offset.resize(hparams.n_layer(), 0);
++
+     cparams.ctx_type          = params.ctx_type;
+     cparams.rope_scaling_type = params.rope_scaling_type;
+     cparams.pooling_type      = params.pooling_type;
+@@ -235,10 +242,10 @@ llama_context::llama_context(
+     cparams.ctx_other = nullptr;
+ 
+     // TODO: more generic
+-    if (model.arch == LLM_ARCH_GEMMA4_ASSISTANT) {
++    if (model.arch == LLM_ARCH_GEMMA4_ASSISTANT || model.arch == LLM_ARCH_DFLY2) {
+         if (params.ctx_other == nullptr) {
+             // TODO: change from runtime_error to llama_exception to avoid printing error message
+-            throw std::runtime_error("Gemma4Assistant requires ctx_other to be set (this warning is normal during memory fitting)");
++            throw std::runtime_error(model.arch_name() + " requires ctx_other to be set (this warning is normal during memory fitting)");
+         }
+ 
+         cparams.ctx_other = params.ctx_other;
+@@ -527,6 +534,10 @@ llama_context::llama_context(
+         };
+ 
+         memory.reset(model.create_memory(params_mem, cparams));
++
++        if (model.arch == LLM_ARCH_DFLY2 && !model.no_alloc()) {
++            dfly2_init_lm_head();
++        }
+     }
+ 
+     // init backends
+@@ -1464,6 +1475,115 @@ void llama_context::set_embeddings_layer_inp_dev(bool value) {
+     layer_inp_dev_alloc();
+ }
+ 
++void llama_context::set_output_qsa_sel(uint32_t lid, bool enable) {
++    GGML_ASSERT(lid < model.hparams.n_layer());
++    if (cparams.output_qsa_sel[lid] != enable) {
++        cparams.output_qsa_sel[lid] = enable;
++        sched_need_reserve = true;
++    }
++}
++
++const int32_t * llama_context::get_qsa_sel_row(uint32_t lid, int32_t batch_row, int32_t * n_sel_out) const {
++    if (lid >= qsa_sel_host.size() || qsa_sel_n_sel[lid] <= 0 || qsa_sel_n_rows[lid] <= 0) {
++        if (n_sel_out) {
++            *n_sel_out = 0;
++        }
++        return nullptr;
++    }
++    const int32_t local_row = batch_row - qsa_sel_row_offset[lid];
++    if (local_row < 0 || local_row >= qsa_sel_n_rows[lid]) {
++        if (n_sel_out) {
++            *n_sel_out = 0;
++        }
++        return nullptr;
++    }
++    if (n_sel_out) {
++        *n_sel_out = qsa_sel_n_sel[lid];
++    }
++    return qsa_sel_host[lid].data() + (size_t) local_row * (size_t) qsa_sel_n_sel[lid];
++}
++
++void llama_context::dfly2_set_step(llama_seq_id seq_id, llama_pos pos_anchor, llama_token anchor_tok, int32_t h_prev_row, int32_t qsa_sel_row) {
++    dfly2_seq_id      = seq_id;
++    dfly2_pos_anchor  = pos_anchor;
++    dfly2_anchor_tok  = anchor_tok;
++    dfly2_h_prev_row  = h_prev_row;
++    dfly2_qsa_sel_row = qsa_sel_row;
++}
++
++void llama_context::dfly2_init_lm_head() {
++    GGML_ASSERT(cparams.ctx_other != nullptr);
++    const llama_model * model_tgt = &cparams.ctx_other->model;
++    const auto & m_dft = static_cast<const llama_model_dfly2 &>(model);
++    GGML_ASSERT(model_tgt->output != nullptr && "DFly2 requires target model output projection");
++    GGML_ASSERT(m_dft.d2t != nullptr && "DFly2 requires d2t draft-to-target vocabulary table");
++
++    const ggml_tensor * tgt_out  = model_tgt->output;
++    const ggml_tensor * tgt_emb  = model_tgt->tok_embd;
++    GGML_ASSERT(tgt_emb != nullptr && "DFly2 requires target model token embeddings");
++
++    const int64_t n_embd        = tgt_out->ne[0];
++    const int64_t n_vocab_tgt   = tgt_out->ne[1];
++    const int64_t n_vocab_dft   = m_dft.d2t->ne[0];
++    const ggml_type out_type    = tgt_out->type;
++    const ggml_type emb_type    = tgt_emb->type;
++    const size_t out_row_bytes  = ggml_row_size(out_type, n_embd);
++    const size_t emb_row_bytes  = ggml_row_size(emb_type, n_embd);
++
++    std::vector<int32_t> d2t_host((size_t) n_vocab_dft);
++    ggml_backend_tensor_get(m_dft.d2t, d2t_host.data(), 0, (size_t) n_vocab_dft * sizeof(int32_t));
++
++    // Read target output rows once at initialization and gather the draft vocab subset
++    std::vector<uint8_t> dft_out_bytes((size_t) n_vocab_dft * out_row_bytes);
++    {
++        std::vector<uint8_t> tgt_bytes((size_t) n_vocab_tgt * out_row_bytes);
++        ggml_backend_tensor_get(tgt_out, tgt_bytes.data(), 0, tgt_bytes.size());
++        for (int64_t i = 0; i < n_vocab_dft; ++i) {
++            const int32_t tid = d2t_host[(size_t) i];
++            GGML_ASSERT(tid >= 0 && tid < n_vocab_tgt);
++            std::memcpy(dft_out_bytes.data() + (size_t) i * out_row_bytes, tgt_bytes.data() + (size_t) tid * out_row_bytes, out_row_bytes);
++        }
++    }
++
++    // Gather draft vocab token embeddings onto the same GPU buffer so the in-graph AR rollout has zero CPU splits
++    std::vector<uint8_t> dft_emb_bytes((size_t) n_vocab_dft * emb_row_bytes);
++    {
++        std::vector<uint8_t> tgt_bytes((size_t) n_vocab_tgt * emb_row_bytes);
++        ggml_backend_tensor_get(tgt_emb, tgt_bytes.data(), 0, tgt_bytes.size());
++        for (int64_t i = 0; i < n_vocab_dft; ++i) {
++            const int32_t tid = d2t_host[(size_t) i];
++            std::memcpy(dft_emb_bytes.data() + (size_t) i * emb_row_bytes, tgt_bytes.data() + (size_t) tid * emb_row_bytes, emb_row_bytes);
++        }
++    }
++
++    ggml_init_params p = {
++        /*.mem_size   =*/ ggml_tensor_overhead() * 8,
++        /*.mem_buffer =*/ nullptr,
++        /*.no_alloc   =*/ true,
++    };
++    ctx_dfly2_lm_head.reset(ggml_init(p));
++    dfly2_lm_head  = ggml_new_tensor_2d(ctx_dfly2_lm_head.get(), out_type, n_embd, n_vocab_dft);
++    dfly2_tok_embd = ggml_new_tensor_2d(ctx_dfly2_lm_head.get(), emb_type, n_embd, n_vocab_dft);
++    ggml_set_name(dfly2_lm_head,  "dfly2.lm_head");
++    ggml_set_name(dfly2_tok_embd, "dfly2.tok_embd");
++
++    ggml_backend_buffer_type_t buft = m_dft.d2t->buffer
++        ? ggml_backend_buffer_get_type(m_dft.d2t->buffer)
++        : ggml_backend_cpu_buffer_type();
++    buf_dfly2_lm_head.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_dfly2_lm_head.get(), buft));
++    if (!buf_dfly2_lm_head) {
++        throw std::runtime_error("failed to allocate DFly2 reduced LM head/embedding buffer");
++    }
++    ggml_backend_tensor_set(dfly2_lm_head,  dft_out_bytes.data(), 0, dft_out_bytes.size());
++    ggml_backend_tensor_set(dfly2_tok_embd, dft_emb_bytes.data(), 0, dft_emb_bytes.size());
++
++    LLAMA_LOG_INFO("%s: built DFly2 reduced LM head [%lld, %lld] (%s, %.2f MiB) + tok_embd (%s, %.2f MiB) on %s\n",
++            __func__, (long long) n_embd, (long long) n_vocab_dft,
++            ggml_type_name(out_type), (double) dft_out_bytes.size() / (1024.0 * 1024.0),
++            ggml_type_name(emb_type), (double) dft_emb_bytes.size() / (1024.0 * 1024.0),
++            ggml_backend_buft_name(buft));
++}
++
+ bool llama_context::supports_embd_row() const {
+     // the DFlash/DSpark decoder graphs read the device buffer
+     if (model.arch != LLM_ARCH_DFLASH) {
+@@ -2343,7 +2463,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+     int64_t n_tokens_prev  = 0;
+ 
+     // ordering for the layer input device buffer
+-    llama_context * inject_src     = has_embd_row ? cparams.ctx_other : nullptr;
++    llama_context * inject_src     = (has_embd_row || model.arch == LLM_ARCH_DFLY2) ? cparams.ctx_other : nullptr;
+     ggml_backend_t  inject_backend = nullptr;
+     if (inject_src) {
+         inject_backend = inject_src->ev_layer_inp_written ? backend_from_dev(inject_src->layer_inp_dev_dev) : nullptr;
+@@ -2525,6 +2645,41 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+         // [TAG_EXTRACT_TARGET_EMBEDDINGS]
+         bool extract_all_idxs = extract_layer_inputs(res, n_tokens_prev, ubatch.n_tokens);
+ 
++        // Extract QSA selected cell indices for DFly2 paired layers (last ubatch / small verify batches).
++        for (size_t il = 0; il < cparams.output_qsa_sel.size(); ++il) {
++            if (!cparams.output_qsa_sel[il]) {
++                continue;
++            }
++            ggml_tensor * t_sel = res->get_qsa_sel((int) il);
++            if (t_sel == nullptr) {
++                qsa_sel_n_sel[il]      = 0;
++                qsa_sel_n_rows[il]     = 0;
++                qsa_sel_row_offset[il] = 0;
++                continue;
++            }
++            const int32_t n_sel  = (int32_t) t_sel->ne[0];
++            const int32_t n_rows = (int32_t) t_sel->ne[1];
++            ggml_backend_t backend_sel = ggml_backend_sched_get_tensor_backend(sched.get(), t_sel);
++            GGML_ASSERT(backend_sel != nullptr);
++            if (n_rows <= 64) {
++                qsa_sel_host[il].resize((size_t) n_sel * (size_t) n_rows);
++                qsa_sel_n_sel[il]      = n_sel;
++                qsa_sel_n_rows[il]     = n_rows;
++                qsa_sel_row_offset[il] = (int32_t) n_tokens_prev;
++                ggml_backend_tensor_get_async(backend_sel, t_sel, qsa_sel_host[il].data(), 0,
++                        (size_t) n_sel * (size_t) n_rows * sizeof(int32_t));
++            } else {
++                // Large prefill ubatch: only copy the last row (the only position drafted from after prefill)
++                qsa_sel_host[il].resize((size_t) n_sel);
++                qsa_sel_n_sel[il]      = n_sel;
++                qsa_sel_n_rows[il]     = 1;
++                qsa_sel_row_offset[il] = (int32_t) (n_tokens_prev + n_rows - 1);
++                const size_t byte_off  = (size_t) (n_rows - 1) * (size_t) n_sel * sizeof(int32_t);
++                ggml_backend_tensor_get_async(backend_sel, t_sel, qsa_sel_host[il].data(), byte_off,
++                        (size_t) n_sel * sizeof(int32_t));
++            }
++        }
++
+         // extract nextn embeddings before
+         // only meaningful in LLAMA_POOLING_TYPE_NONE (per-token); other pooling modes are ignored.
+         {
+@@ -3120,9 +3275,16 @@ llm_graph_params llama_context::graph_params(
+         /*.cross       =*/ &cross,
+         /*.moe_cache   =*/ moe_cache.get(),
+         /*.layer_inp_dev =*/ layer_inp_dev,
+-        /*.layer_inp_src =*/ supports_embd_row() ? cparams.ctx_other->get_layer_inp_dev() : nullptr,
++        /*.layer_inp_src =*/ (supports_embd_row() || model.arch == LLM_ARCH_DFLY2) && cparams.ctx_other ? cparams.ctx_other->get_layer_inp_dev() : nullptr,
+         /*.h_nextn_dev   =*/ cparams.embeddings_nextn_dev ? h_nextn_dev : nullptr,
+         /*.h_nextn_src   =*/ supports_state_row() ? cparams.ctx_state_src->get_h_nextn_dev() : nullptr,
++        /*.dfly2_lm_head     =*/ dfly2_lm_head,
++        /*.dfly2_tok_embd    =*/ dfly2_tok_embd,
++        /*.dfly2_seq_id      =*/ dfly2_seq_id,
++        /*.dfly2_pos_anchor  =*/ dfly2_pos_anchor,
++        /*.dfly2_anchor_tok  =*/ dfly2_anchor_tok,
++        /*.dfly2_h_prev_row  =*/ dfly2_h_prev_row,
++        /*.dfly2_qsa_sel_row =*/ dfly2_qsa_sel_row,
+         /*.w_scales    =*/ &model.w_scales,
+         /*.samplers    =*/ sampling.samplers,
+         /*.n_outputs   =*/ n_outputs,
+@@ -4792,6 +4954,20 @@ void llama_set_embeddings_layer_inp_dev(llama_context * ctx, bool value) {
+     ctx->set_embeddings_layer_inp_dev(value);
+ }
+ 
++void llama_set_output_qsa_sel(llama_context * ctx, uint32_t lid, bool value) {
++    ctx->set_output_qsa_sel(lid, value);
++}
++
++void llama_dfly2_set_step(
++        llama_context * ctx,
++        llama_seq_id    seq_id,
++        llama_pos       pos_anchor,
++        llama_token     anchor_tok,
++        int32_t         h_prev_row,
++        int32_t         qsa_sel_row) {
++    ctx->dfly2_set_step(seq_id, pos_anchor, anchor_tok, h_prev_row, qsa_sel_row);
++}
++
+ bool llama_supports_embd_row(const llama_context * ctx) {
+     return ctx->supports_embd_row();
+ }
+diff --git a/src/llama-context.h b/src/llama-context.h
+index e7ababe51..f2440d027 100644
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -126,6 +126,12 @@ struct llama_context {
+     void set_embeddings_layer_inp(uint32_t lid, bool enable);
+     void set_embeddings_layer_inp_dev(bool value);
+ 
++    void set_output_qsa_sel(uint32_t lid, bool enable);
++    const int32_t * get_qsa_sel_row(uint32_t lid, int32_t batch_row, int32_t * n_sel_out) const;
++
++    void dfly2_set_step(llama_seq_id seq_id, llama_pos pos_anchor, llama_token anchor_tok, int32_t h_prev_row, int32_t qsa_sel_row);
++    ggml_tensor * get_dfly2_lm_head() const { return dfly2_lm_head; }
++
+     // whether decode accepts entries whose embd is a row of ctx_other's layer input device buffer
+     bool supports_embd_row() const;
+ 
+@@ -493,6 +499,26 @@ private:
+     bool ev_h_nextn_written_recorded = false;
+     bool ev_h_nextn_read_recorded    = false;
+ 
++    // host-side QSA selected cell indices per layer [n_sel * n_rows], populated when cparams.output_qsa_sel[il] is true
++    std::vector<std::vector<int32_t>> qsa_sel_host;
++    std::vector<int32_t>              qsa_sel_n_sel;
++    std::vector<int32_t>              qsa_sel_n_rows;
++    std::vector<int32_t>              qsa_sel_row_offset;
++
++    // DFly2 reduced LM head & token embeddings [n_embd, n_vocab_dft] gathered once from ctx_other via model.d2t
++    ggml_context_ptr        ctx_dfly2_lm_head;
++    ggml_backend_buffer_ptr buf_dfly2_lm_head;
++    ggml_tensor *           dfly2_lm_head  = nullptr;
++    ggml_tensor *           dfly2_tok_embd = nullptr;
++
++    llama_seq_id dfly2_seq_id      = 0;
++    llama_pos    dfly2_pos_anchor  = 0;
++    llama_token  dfly2_anchor_tok  = 0;
++    int32_t      dfly2_h_prev_row  = 0;
++    int32_t      dfly2_qsa_sel_row = -1;
++
++    void dfly2_init_lm_head();
++
+     // keep copies of the per-sequence memory on the device
+     std::map<llama_seq_id, llama_memory_buffers> mem_storage;
+ 
+diff --git a/src/llama-cparams.h b/src/llama-cparams.h
+index d1e7e1284..ad067c70e 100644
+--- a/src/llama-cparams.h
++++ b/src/llama-cparams.h
+@@ -62,6 +62,7 @@ struct llama_cparams {
+     std::vector<bool> embeddings_layer_inp; // [n_layer()] extract input embeddings for layer
+     bool embeddings_layer_inp_dev; // write enabled layer inputs to a device buffer instead of host
+     bool embeddings_nextn_dev;     // write the unmasked h_nextn rows to a device buffer instead of host, see llama_set_embeddings_nextn_dev()
++    std::vector<bool> output_qsa_sel; // [n_layer()] export QSA selected cell indices [n_sel, n_tokens] (-1 for invalid) for DFly2 drafter
+ 
+     enum llama_context_type ctx_type;
+     enum llama_rope_scaling_type rope_scaling_type;
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index e14fd2a86..7b30a8ae5 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -1630,6 +1630,9 @@ void llm_graph_result::reset() {
+     t_layer_inp.resize(LLAMA_MAX_LAYERS + 1);
+     std::fill(t_layer_inp.begin(), t_layer_inp.end(), nullptr);
+ 
++    t_qsa_sel.resize(LLAMA_MAX_LAYERS);
++    std::fill(t_qsa_sel.begin(), t_qsa_sel.end(), nullptr);
++
+     t_sampled.clear();
+     t_sampled_probs.clear();
+     t_sampled_logits.clear();
+@@ -1691,6 +1694,12 @@ void llm_graph_result::set_outputs(const llm_graph_params & params) {
+                 ggml_set_output(t_layer_inp[il]);
+             }
+         }
++        const auto & output_qsa_sel = params.cparams.output_qsa_sel;
++        for (size_t il = 0; il < output_qsa_sel.size(); ++il) {
++            if (output_qsa_sel[il] && t_qsa_sel[il] != nullptr) {
++                ggml_set_output(t_qsa_sel[il]);
++            }
++        }
+     }
+     // the chains are read on the host after compute, so keep every one alive
+     for (auto * tensor : t_sampling_all) {
+diff --git a/src/llama-graph.h b/src/llama-graph.h
+index 4406399cc..0398ed08d 100644
+--- a/src/llama-graph.h
++++ b/src/llama-graph.h
+@@ -896,6 +896,15 @@ struct llm_graph_params {
+     ggml_tensor * layer_inp_src = nullptr; // ctx_other's layer input device buffer (read)
+     ggml_tensor * h_nextn_dev   = nullptr; // own h_nextn device buffer (write)
+     ggml_tensor * h_nextn_src   = nullptr; // ctx_state_src's h_nextn device buffer (read)
++
++    // DFly2 drafter sidecar per-step inputs
++    ggml_tensor * dfly2_lm_head     = nullptr; // [n_embd, n_vocab_dft] reduced target output head
++    ggml_tensor * dfly2_tok_embd    = nullptr; // [n_embd, n_vocab_dft] reduced target token embeddings on GPU
++    llama_seq_id  dfly2_seq_id      = 0;
++    llama_pos     dfly2_pos_anchor  = 0;
++    llama_token   dfly2_anchor_tok  = 0;
++    int32_t       dfly2_h_prev_row  = 0;
++    int32_t       dfly2_qsa_sel_row = -1;
+     const llama_weight_scales * w_scales = nullptr;
+ 
+     std::map<llama_seq_id, llama_sampler *> samplers;
+@@ -1022,6 +1031,7 @@ public:
+     ggml_tensor * get_h_nextn()     const { return t_h_nextn; }
+ 
+     ggml_tensor * get_layer_inp(int il) const { return t_layer_inp[il]; }
++    ggml_tensor * get_qsa_sel(int il)   const { return t_qsa_sel[il]; }
+ 
+     ggml_cgraph  * get_gf()  const { return gf; }
+     ggml_context * get_ctx() const { return ctx_compute.get(); }
+@@ -1064,6 +1074,7 @@ public:
+     ggml_tensor * t_h_nextn     = nullptr; // [n_embd, n_outputs] hidden state before final output norm
+ 
+     std::vector<ggml_tensor *> t_layer_inp;
++    std::vector<ggml_tensor *> t_qsa_sel;
+ 
+     std::vector<ggml_tensor *> t_sampled;
+     std::vector<ggml_tensor *> t_sampled_probs;
+diff --git a/src/llama-hparams.h b/src/llama-hparams.h
+index 63aab2da4..3ce13610b 100644
+--- a/src/llama-hparams.h
++++ b/src/llama-hparams.h
+@@ -309,6 +309,17 @@ struct llama_hparams {
+     uint32_t dflash_selector_rank    = 0;
+     uint32_t dflash_selector_top_k   = 0;
+     bool     dflash_softcap_post     = false; // DFlash2 softcaps the selector scores instead of the logits
++
++    // DFly2 drafter
++    std::array<int32_t, LLAMA_MAX_LAYERS> dfly2_paired_layers = {};
++    uint32_t dfly2_n_paired_layers    = 0;
++    uint32_t dfly2_gamma              = 0;
++    bool     dfly2_causal_attn        = true;
++    uint32_t dfly2_context_corr_layer = 0;
++    bool     dfly2_output_gate        = true;
++    bool     dfly2_conf_enabled       = false;
++    uint32_t dfly2_draft_vocab_size   = 0;
++    uint32_t dfly2_target_vocab_size  = 0;
+     bool     dspark_f_rnn            = false; // rnn markov head reads f_rnn from embd_state
+     uint32_t lilicorr_hidden_size    = 0;
+     uint32_t lilicorr_candidate_topk = 0;
+diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
+index a8f5cd6ab..128c6a3e1 100644
+--- a/src/llama-kv-cache.cpp
++++ b/src/llama-kv-cache.cpp
+@@ -1301,6 +1301,12 @@ ggml_tensor * llama_kv_cache::get_k_storage(int32_t il) const {
+     return layers[ikv].k;
+ }
+ 
++ggml_tensor * llama_kv_cache::get_v_storage(int32_t il) const {
++    const int32_t ikv = map_layer_ids.at(il);
++
++    return layers[ikv].v;
++}
++
+ const llama_kv_cells & llama_kv_cache::get_cells(llama_seq_id seq_id) const {
+     GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < seq_to_stream.size());
+ 
+diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
+index acff46e19..6c048940a 100644
+--- a/src/llama-kv-cache.h
++++ b/src/llama-kv-cache.h
+@@ -168,6 +168,8 @@ public:
+ 
+     std::vector<uint32_t> get_layer_ids() const;
+     ggml_tensor * get_k_storage(int32_t il) const;
++    ggml_tensor * get_v_storage(int32_t il) const;
++    bool          is_v_trans() const { return v_trans; }
+ 
+     const llama_kv_cells & get_cells(llama_seq_id seq_id) const;
+ 
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index 41e36c898..f92509400 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -389,6 +389,8 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
+             return new llama_model_eagle3(params);
+         case LLM_ARCH_DFLASH:
+             return new llama_model_dflash(params);
++        case LLM_ARCH_DFLY2:
++            return new llama_model_dfly2(params);
+         case LLM_ARCH_MIMO2:
+             return new llama_model_mimo2(params);
+         case LLM_ARCH_KIMI_LINEAR:
+@@ -3051,6 +3053,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
+         case LLM_ARCH_CLEF_OMNI:
+         case LLM_ARCH_KOKORO:
+         case LLM_ARCH_TINY_VOCA:
++        case LLM_ARCH_DFLY2:
+             {
+                 res = nullptr;
+             } break;
+@@ -3973,6 +3976,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
+         case LLM_ARCH_BEAM:
+         case LLM_ARCH_KOLIBRI1:
+         case LLM_ARCH_DOMYN_EDGE:
++        case LLM_ARCH_DFLY2:
+             return LLAMA_ROPE_TYPE_NEOX;
+ 
+         case LLM_ARCH_DFLASH:
+@@ -4360,3 +4364,17 @@ uint32_t llama_model_get_tok_embd_rows(const struct llama_model * model, const l
+ 
+     return n_tokens * (uint32_t) tensor->ne[0];
+ }
++
++int32_t llama_model_dfly2_paired_layers(const struct llama_model * model, int32_t * out, int32_t max_n) {
++    if (!model || model->arch != LLM_ARCH_DFLY2) {
++        return 0;
++    }
++    const int32_t n = (int32_t) model->hparams.dfly2_n_paired_layers;
++    if (out && max_n > 0) {
++        const int32_t lim = std::min(n, max_n);
++        for (int32_t i = 0; i < lim; ++i) {
++            out[i] = model->hparams.dfly2_paired_layers[(size_t) i];
++        }
++    }
++    return n;
++}
+diff --git a/src/llama-quant.cpp b/src/llama-quant.cpp
+index 8c3e11d56..23219f3e3 100644
+--- a/src/llama-quant.cpp
++++ b/src/llama-quant.cpp
+@@ -407,6 +407,13 @@ static bool tensor_allows_quantization(const llama_model_quantize_params * param
+         quantize &= name.find("hc_") == std::string::npos;
+     }
+ 
++    // dfly2: keep mask_emb, block_gate_bias, and confidence head in F32
++    if (arch == LLM_ARCH_DFLY2) {
++        quantize &= name != "mask_emb";
++        quantize &= name != "corr.block_gate_bias";
++        quantize &= name.find("conf.") == std::string::npos;
++    }
++
+     // raon1_mini: mHC selectors and small RDA gate projections
+     if (arch == LLM_ARCH_RAON1_MINI) {
+         quantize &= name.find("hc_")             == std::string::npos;
+diff --git a/src/llama-vocab.cpp b/src/llama-vocab.cpp
+index 8b9356684..819965f97 100644
+--- a/src/llama-vocab.cpp
++++ b/src/llama-vocab.cpp
+@@ -2285,7 +2285,9 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
+ 
+     // determine vocab type
+     {
+-        ml.get_key(LLM_KV_TOKENIZER_MODEL, tokenizer_model);
++        if (!ml.get_key(LLM_KV_TOKENIZER_MODEL, tokenizer_model, kv.arch != LLM_ARCH_DFLY2)) {
++            tokenizer_model = "no_vocab";
++        }
+         ml.get_key(LLM_KV_TOKENIZER_PRE,   tokenizer_pre, false);
+ 
+         ml.get_key(LLM_KV_TOKENIZER_TOKEN_TYPE_COUNT, n_token_types, false);
+diff --git a/src/models/dfly2.cpp b/src/models/dfly2.cpp
+new file mode 100644
+index 000000000..efad2377b
+--- /dev/null
++++ b/src/models/dfly2.cpp
+@@ -0,0 +1,694 @@
++#include "models.h"
++#include "../llama-context.h"
++#include "../llama-kv-cache.h"
++#include "../llama-memory-hybrid.h"
++
++#include <algorithm>
++#include <cmath>
++#include <cstring>
++#include <stdexcept>
++#include <utility>
++#include <vector>
++
++void llama_model_dfly2::load_arch_hparams(llama_model_loader & ml) {
++    ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
++
++    ml.get_arr_n(LLM_KV_DFLY2_PAIRED_LAYERS, hparams.dfly2_n_paired_layers);
++    if (hparams.dfly2_n_paired_layers != hparams.n_layer() || hparams.dfly2_n_paired_layers > LLAMA_MAX_LAYERS) {
++        throw std::runtime_error("dfly2.paired_layers length must match dfly2.block_count");
++    }
++    ml.get_arr(LLM_KV_DFLY2_PAIRED_LAYERS, hparams.dfly2_paired_layers);
++    ml.get_key(LLM_KV_DFLY2_GAMMA,                 hparams.dfly2_gamma);
++    ml.get_key(LLM_KV_DFLY2_CAUSAL_ATTN,           hparams.dfly2_causal_attn, false);
++    ml.get_key(LLM_KV_DFLY2_CONTEXT_CORR_LAYER,    hparams.dfly2_context_corr_layer, false);
++    ml.get_key(LLM_KV_DFLY2_ATTENTION_OUTPUT_GATE, hparams.dfly2_output_gate, false);
++    ml.get_key(LLM_KV_DFLY2_CONFIDENCE_ENABLED,    hparams.dfly2_conf_enabled, false);
++    ml.get_key(LLM_KV_DFLY2_DRAFT_VOCAB_SIZE,      hparams.dfly2_draft_vocab_size);
++    ml.get_key(LLM_KV_DFLY2_TARGET_VOCAB_SIZE,     hparams.dfly2_target_vocab_size, false);
++
++    if (hparams.dfly2_gamma == 0 || hparams.dfly2_gamma > 15) {
++        throw std::runtime_error("dfly2.gamma must be in [1, 15]");
++    }
++}
++
++void llama_model_dfly2::load_arch_tensors(llama_model_loader &) {
++    LLAMA_LOAD_LOCALS;
++
++    const int64_t gamma       = hparams.dfly2_gamma;
++    const int64_t head_dim    = hparams.n_embd_head_k(0);
++    const int64_t q_mult      = hparams.dfly2_output_gate ? 2 : 1;
++    const int64_t n_vocab_dft = hparams.dfly2_draft_vocab_size;
++
++    mask_emb      = create_tensor(tn(LLM_TENSOR_DFLY2_MASK_EMB),              { n_embd, gamma }, 0);
++    inj_norm_emb  = create_tensor(tn(LLM_TENSOR_DFLY2_INJ_NORM_EMB, "weight"), { n_embd }, 0);
++    inj_norm_hid  = create_tensor(tn(LLM_TENSOR_DFLY2_INJ_NORM_HID, "weight"), { n_embd }, 0);
++    inj_proj      = create_tensor(tn(LLM_TENSOR_DFLY2_INJ_PROJ, "weight"),     { 2*n_embd, n_embd }, 0);
++    inj_gate      = create_tensor(tn(LLM_TENSOR_DFLY2_INJ_GATE),               { n_embd }, 0);
++    inj_mask_gate = create_tensor(tn(LLM_TENSOR_DFLY2_INJ_MASK_GATE),          { n_embd }, TENSOR_NOT_REQUIRED);
++
++    for (int il = 0; il < n_layer; ++il) {
++        auto & layer = layers[il];
++
++        layer.attn_norm   = create_tensor(tn(LLM_TENSOR_ATTN_NORM,   "weight", il), { n_embd }, 0);
++        layer.wq          = create_tensor(tn(LLM_TENSOR_ATTN_Q,      "weight", il), { n_embd, n_head * head_dim * q_mult }, 0);
++        layer.wk          = create_tensor(tn(LLM_TENSOR_ATTN_K,      "weight", il), { n_embd, n_head_kv * head_dim }, 0);
++        layer.wv          = create_tensor(tn(LLM_TENSOR_ATTN_V,      "weight", il), { n_embd, n_head_kv * head_dim }, 0);
++        layer.wo          = create_tensor(tn(LLM_TENSOR_ATTN_OUT,    "weight", il), { n_head * head_dim, n_embd }, 0);
++        layer.attn_q_norm = create_tensor(tn(LLM_TENSOR_ATTN_Q_NORM, "weight", il), { head_dim }, 0);
++        layer.attn_k_norm = create_tensor(tn(LLM_TENSOR_ATTN_K_NORM, "weight", il), { head_dim }, 0);
++
++        layer.ffn_norm    = create_tensor(tn(LLM_TENSOR_FFN_NORM,    "weight", il), { n_embd }, 0);
++        layer.ffn_gate    = create_tensor(tn(LLM_TENSOR_FFN_GATE,    "weight", il), { n_embd, n_ff }, 0);
++        layer.ffn_up      = create_tensor(tn(LLM_TENSOR_FFN_UP,      "weight", il), { n_embd, n_ff }, 0);
++        layer.ffn_down    = create_tensor(tn(LLM_TENSOR_FFN_DOWN,    "weight", il), { n_ff, n_embd }, 0);
++    }
++
++    corr_norm_h          = create_tensor(tn(LLM_TENSOR_DFLY2_CORR_NORM_H, "weight"),      { n_embd }, 0);
++    corr_norm_e          = create_tensor(tn(LLM_TENSOR_DFLY2_CORR_NORM_E, "weight"),      { n_embd }, 0);
++    corr_swiglu_gate     = create_tensor(tn(LLM_TENSOR_DFLY2_CORR_SWIGLU_GATE, "weight"), { 2*n_embd, n_embd }, 0);
++    corr_swiglu_up       = create_tensor(tn(LLM_TENSOR_DFLY2_CORR_SWIGLU_UP, "weight"),   { 2*n_embd, n_embd }, 0);
++    corr_swiglu_down     = create_tensor(tn(LLM_TENSOR_DFLY2_CORR_SWIGLU_DOWN, "weight"), { n_embd, n_embd }, 0);
++    corr_q_proj          = create_tensor(tn(LLM_TENSOR_DFLY2_CORR_Q_PROJ, "weight"),      { 2*n_embd, n_head * head_dim }, 0);
++    corr_q_norm          = create_tensor(tn(LLM_TENSOR_DFLY2_CORR_Q_NORM, "weight"),      { head_dim }, 0);
++    corr_k_blk_proj      = create_tensor(tn(LLM_TENSOR_DFLY2_CORR_K_BLK_PROJ, "weight"),  { n_embd, n_head_kv * head_dim }, 0);
++    corr_v_blk_proj      = create_tensor(tn(LLM_TENSOR_DFLY2_CORR_V_BLK_PROJ, "weight"),  { n_embd, n_head_kv * head_dim }, 0);
++    corr_k_blk_norm      = create_tensor(tn(LLM_TENSOR_DFLY2_CORR_K_BLK_NORM, "weight"),  { head_dim }, 0);
++    corr_block_gate      = create_tensor(tn(LLM_TENSOR_DFLY2_CORR_BLOCK_GATE, "weight"),  { 2*n_embd, n_head }, 0);
++    corr_block_gate_bias = create_tensor(tn(LLM_TENSOR_DFLY2_CORR_BLOCK_GATE_BIAS),       { 16, n_head }, 0);
++    corr_o_proj          = create_tensor(tn(LLM_TENSOR_DFLY2_CORR_O_PROJ, "weight"),      { n_head * head_dim, n_embd }, 0);
++
++    if (hparams.dfly2_conf_enabled) {
++        conf_proj_w = create_tensor(tn(LLM_TENSOR_DFLY2_CONF_PROJ, "weight"), { n_embd, 1 }, 0);
++        conf_proj_b = create_tensor(tn(LLM_TENSOR_DFLY2_CONF_PROJ, "bias"),   { 1 }, 0);
++    }
++
++    d2t = create_tensor(tn(LLM_TENSOR_D2T), { n_vocab_dft }, 0);
++}
++
++namespace {
++
++static const llama_kv_cache * get_target_kv_cache(const llama_context * ctx_other) {
++    if (!ctx_other) {
++        return nullptr;
++    }
++    const llama_memory_t mem = llama_get_memory(ctx_other);
++    if (!mem) {
++        return nullptr;
++    }
++    if (const auto * hyb = dynamic_cast<const llama_memory_hybrid *>(mem)) {
++        return hyb->get_mem_attn();
++    }
++    return dynamic_cast<const llama_kv_cache *>(mem);
++}
++
++static int64_t compute_dfly2_n_ctx_alloc(
++        const llama_hparams & hparams,
++        const llama_context * ctx_other,
++        const llama_kv_cache * kv_tgt,
++        llama_seq_id seq_id,
++        llama_pos pos_anchor,
++        int32_t qsa_sel_row,
++        bool is_reserve) {
++    if (is_reserve) {
++        // Reserve enough compute buffer for a full QSA selection window (2080 -> 2304)
++        const int64_t kv_sz = kv_tgt ? (int64_t) kv_tgt->get_size() : 2304;
++        return std::min<int64_t>(2304, GGML_PAD(std::max<int64_t>(kv_sz, 256), 256));
++    }
++
++    int64_t n_ctx = 0;
++    if (qsa_sel_row >= 0 && ctx_other) {
++        for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
++            int32_t n_sel = 0;
++            const int32_t * row = ctx_other->get_qsa_sel_row(
++                    (uint32_t) hparams.dfly2_paired_layers[il], qsa_sel_row, &n_sel);
++            if (row && n_sel > n_ctx) {
++                n_ctx = n_sel;
++            }
++        }
++    }
++
++    if (n_ctx == 0 && kv_tgt) {
++        const auto & cells = kv_tgt->get_cells(seq_id);
++        const uint32_t n_cells = cells.size();
++        for (uint32_t c = 0; c < n_cells; ++c) {
++            if (!cells.is_empty(c) && cells.seq_has(c, seq_id)) {
++                const llama_pos p = cells.pos_get(c);
++                if (p >= 0 && p < pos_anchor) {
++                    n_ctx++;
++                }
++            }
++        }
++    }
++
++    return GGML_PAD(std::max<int64_t>(n_ctx, 1), 256);
++}
++
++class llm_graph_input_dfly2 : public llm_graph_input_i {
++public:
++    llm_graph_input_dfly2(
++            const llama_hparams & hparams,
++            const llama_context * ctx_other,
++            const llama_kv_cache * kv_tgt,
++            int64_t n_draft,
++            int64_t n_ctx_alloc,
++            uint32_t seq_stream,
++            bool use_f16_mask,
++            bool is_reserve) :
++        hparams(hparams),
++        ctx_other(ctx_other),
++        kv_tgt(kv_tgt),
++        n_draft(n_draft),
++        n_ctx_alloc(n_ctx_alloc),
++        seq_stream(seq_stream),
++        use_f16_mask(use_f16_mask),
++        is_reserve(is_reserve) {}
++
++    void set_input(const llama_ubatch * /*ubatch*/) override {
++        const int64_t l_blk  = 1 + n_draft;
++        const int64_t n_embd = hparams.n_embd;
++
++        // 1. Anchor token embedding [n_embd, 1] F32 looked up on host (eliminates CPU<->GPU split on tok_embd)
++        std::vector<float> emb_buf((size_t) n_embd, 0.0f);
++        if (!is_reserve && ctx_other) {
++            const llama_model * model_tgt = llama_get_model(ctx_other);
++            const llama_token tid = anchor_tok_id >= 0 ? anchor_tok_id : 0;
++            llama_model_get_tok_embd_rows(model_tgt, &tid, 1, emb_buf.data());
++        }
++        ggml_backend_tensor_set(anchor_emb_inp, emb_buf.data(), 0, emb_buf.size() * sizeof(float));
++
++        // 2. Block positions [pos_anchor, pos_anchor + 1, ..., pos_anchor + gamma]
++        std::vector<int32_t> pos_data((size_t) l_blk);
++        for (int64_t i = 0; i < l_blk; ++i) {
++            pos_data[(size_t) i] = (int32_t) (pos_anchor + i);
++        }
++        ggml_backend_tensor_set(pos_blk, pos_data.data(), 0, pos_data.size() * sizeof(int32_t));
++
++        // 3. Target pre-output_norm hidden state row index
++        if (h_prev_row_t) {
++            int32_t r = h_prev_row >= 0 ? h_prev_row : 0;
++            ggml_backend_tensor_set(h_prev_row_t, &r, 0, sizeof(int32_t));
++        }
++
++        // 4. Per-layer context cell indices and attention masks
++        const int64_t n_total = n_ctx_alloc + l_blk;
++        const bool causal     = hparams.dfly2_causal_attn;
++        const uint32_t n_lay  = hparams.n_layer();
++        const uint32_t ci     = std::min<uint32_t>(hparams.dfly2_context_corr_layer, n_lay - 1);
++
++        // Pre-collect dense cells once if any layer needs dense fallback
++        std::vector<int32_t> dense_cells;
++        bool dense_built = false;
++        auto ensure_dense = [&]() {
++            if (dense_built) {
++                return;
++            }
++            dense_built = true;
++            if (is_reserve || !kv_tgt) {
++                return;
++            }
++            const auto & cells = kv_tgt->get_cells(seq_id);
++            const uint32_t n_cells = cells.size();
++            std::vector<std::pair<llama_pos, int32_t>> pairs;
++            pairs.reserve(std::min<size_t>(n_cells, (size_t) n_ctx_alloc));
++            for (uint32_t c = 0; c < n_cells; ++c) {
++                if (!cells.is_empty(c) && cells.seq_has(c, seq_id)) {
++                    const llama_pos p = cells.pos_get(c);
++                    if (p >= 0 && p < pos_anchor) {
++                        pairs.emplace_back(p, (int32_t) c);
++                    }
++                }
++            }
++            std::sort(pairs.begin(), pairs.end(), [](const auto & a, const auto & b) {
++                return a.first < b.first;
++            });
++            dense_cells.reserve(pairs.size());
++            for (const auto & pr : pairs) {
++                dense_cells.push_back(pr.second);
++            }
++        };
++
++        std::vector<int32_t> cells_buf((size_t) n_ctx_alloc);
++        std::vector<float>   ctx_m_f32((size_t) n_ctx_alloc);
++        std::vector<float>   blk_m_f32((size_t) n_total * (size_t) l_blk);
++        std::vector<ggml_fp16_t> blk_m_f16;
++        std::vector<ggml_fp16_t> corr_m_f16;
++        if (use_f16_mask) {
++            blk_m_f16.resize((size_t) n_total * (size_t) l_blk);
++            corr_m_f16.resize((size_t) n_ctx_alloc);
++        }
++
++        const int64_t kv_sz = kv_tgt ? (int64_t) kv_tgt->get_size() : 1;
++
++        for (uint32_t il = 0; il < n_lay; ++il) {
++            std::fill(cells_buf.begin(), cells_buf.end(), 0);
++            std::fill(ctx_m_f32.begin(), ctx_m_f32.end(), -INFINITY);
++
++            if (!is_reserve) {
++                int32_t n_sel = 0;
++                const int32_t * sel_row = (qsa_sel_row >= 0 && ctx_other)
++                    ? ctx_other->get_qsa_sel_row((uint32_t) hparams.dfly2_paired_layers[il], qsa_sel_row, &n_sel)
++                    : nullptr;
++
++                if (sel_row && n_sel > 0) {
++                    const int64_t lim = std::min<int64_t>(n_sel, n_ctx_alloc);
++                    for (int64_t j = 0; j < lim; ++j) {
++                        const int32_t c = sel_row[j];
++                        if (c >= 0 && c < kv_sz) {
++                            cells_buf[(size_t) j] = c;
++                            ctx_m_f32[(size_t) j] = 0.0f;
++                        }
++                    }
++                } else {
++                    ensure_dense();
++                    const int64_t lim = std::min<int64_t>((int64_t) dense_cells.size(), n_ctx_alloc);
++                    for (int64_t j = 0; j < lim; ++j) {
++                        cells_buf[(size_t) j] = dense_cells[(size_t) j];
++                        ctx_m_f32[(size_t) j] = 0.0f;
++                    }
++                }
++            }
++
++            ggml_backend_tensor_set(ctx_cells[il], cells_buf.data(), 0, cells_buf.size() * sizeof(int32_t));
++
++            // Build [n_total, l_blk] mask = [ctx_m | blk_causal]
++            for (int64_t r = 0; r < l_blk; ++r) {
++                float * row_ptr = blk_m_f32.data() + (size_t) r * (size_t) n_total;
++                std::memcpy(row_ptr, ctx_m_f32.data(), (size_t) n_ctx_alloc * sizeof(float));
++                for (int64_t c = 0; c < l_blk; ++c) {
++                    row_ptr[n_ctx_alloc + c] = (!causal || c <= r) ? 0.0f : -INFINITY;
++                }
++            }
++
++            if (use_f16_mask) {
++                ggml_fp32_to_fp16_row(blk_m_f32.data(), blk_m_f16.data(), blk_m_f32.size());
++                ggml_backend_tensor_set(blk_masks[il], blk_m_f16.data(), 0, blk_m_f16.size() * sizeof(ggml_fp16_t));
++            } else {
++                ggml_backend_tensor_set(blk_masks[il], blk_m_f32.data(), 0, blk_m_f32.size() * sizeof(float));
++            }
++
++            if (il == ci && corr_ctx_mask) {
++                if (use_f16_mask) {
++                    ggml_fp32_to_fp16_row(ctx_m_f32.data(), corr_m_f16.data(), ctx_m_f32.size());
++                    ggml_backend_tensor_set(corr_ctx_mask, corr_m_f16.data(), 0, corr_m_f16.size() * sizeof(ggml_fp16_t));
++                } else {
++                    ggml_backend_tensor_set(corr_ctx_mask, ctx_m_f32.data(), 0, ctx_m_f32.size() * sizeof(float));
++                }
++            }
++        }
++    }
++
++    bool can_reuse(const llm_graph_params & params) override {
++        if (is_reserve) {
++            return false;
++        }
++        const llama_kv_cache * cur_kv = get_target_kv_cache(params.cparams.ctx_other);
++        if (cur_kv != kv_tgt) {
++            return false;
++        }
++        const uint32_t cur_stream = cur_kv ? cur_kv->get_stream(params.dfly2_seq_id) : 0;
++        if (cur_stream != seq_stream) {
++            return false;
++        }
++        const int64_t cur_n_draft = (hparams.dfly2_causal_attn && params.ubatch.n_tokens > 0 && params.ubatch.n_tokens <= hparams.dfly2_gamma)
++            ? (int64_t) params.ubatch.n_tokens
++            : (int64_t) hparams.dfly2_gamma;
++        if (cur_n_draft != n_draft) {
++            return false;
++        }
++        const int64_t cur_n_ctx = compute_dfly2_n_ctx_alloc(
++                hparams, params.cparams.ctx_other, cur_kv,
++                params.dfly2_seq_id, params.dfly2_pos_anchor, params.dfly2_qsa_sel_row, false);
++        if (cur_n_ctx != n_ctx_alloc) {
++            return false;
++        }
++        // Update mutable step scalars for the upcoming set_input() call
++        seq_id        = params.dfly2_seq_id;
++        pos_anchor    = params.dfly2_pos_anchor;
++        anchor_tok_id = params.dfly2_anchor_tok;
++        h_prev_row    = params.dfly2_h_prev_row;
++        qsa_sel_row   = params.dfly2_qsa_sel_row;
++        return true;
++    }
++
++    const llama_hparams & hparams;
++    const llama_context * ctx_other;
++    const llama_kv_cache * kv_tgt;
++    int64_t  n_draft;
++    int64_t  n_ctx_alloc;
++    uint32_t seq_stream;
++    bool     use_f16_mask;
++    bool     is_reserve;
++
++    llama_seq_id seq_id        = 0;
++    llama_pos    pos_anchor    = 0;
++    llama_token  anchor_tok_id = 0;
++    int32_t      h_prev_row    = 0;
++    int32_t      qsa_sel_row   = -1;
++
++    ggml_tensor * anchor_emb_inp = nullptr; // F32 [n_embd, 1]
++    ggml_tensor * pos_blk        = nullptr; // I32 [l_blk]
++    ggml_tensor * h_prev_row_t  = nullptr; // I32 [1]
++    std::vector<ggml_tensor *> ctx_cells;  // n_layer x I32 [n_ctx_alloc]
++    std::vector<ggml_tensor *> blk_masks;  // n_layer x F16/F32 [n_ctx_alloc + l_blk, l_blk]
++    ggml_tensor * corr_ctx_mask = nullptr; // F16/F32 [n_ctx_alloc, 1]
++};
++
++} // namespace
++
++struct llama_model_dfly2::graph : public llm_graph_context {
++    ggml_tensor * mul_mat_f32(ggml_tensor * w, ggml_tensor * x) const {
++        ggml_tensor * cur = ggml_mul_mat(ctx0, w, x);
++        ggml_prec_set_acc(cur, GGML_PREC_F32);
++        return cur;
++    }
++
++    ggml_tensor * build_rope_dfly2(ggml_tensor * x, ggml_tensor * pos) const {
++        // Partial NEOX RoPE over first rope_dim=64 dimensions (identical to Qwen3.8 text M-RoPE)
++        return ggml_rope_ext(ctx0, x, pos, nullptr,
++                n_rot, GGML_ROPE_TYPE_NEOX, n_ctx_orig, freq_base, freq_scale,
++                ext_factor, attn_factor, beta_fast, beta_slow);
++    }
++
++    // GQA attention with F32 accumulation (Flash Attention if enabled, else pure F32 SDPA).
++    // q: [D, n_q, n_head], k: [D, n_kv, n_head_kv], v: [D, n_kv, n_head_kv], mask: [n_kv, n_q] (or nullptr)
++    // returns: [D, n_head, n_q] in F32
++    ggml_tensor * build_gqa_attn(
++            ggml_tensor * q,
++            ggml_tensor * k,
++            ggml_tensor * v,
++            ggml_tensor * mask,
++            float         scale,
++            bool          force_f32_sdpa = false) const {
++        if (cparams.flash_attn && !force_f32_sdpa) {
++            ggml_tensor * kf = (k->type == GGML_TYPE_F32) ? ggml_cast(ctx0, k, GGML_TYPE_F16) : k;
++            ggml_tensor * vf = (v->type == GGML_TYPE_F32) ? ggml_cast(ctx0, v, GGML_TYPE_F16) : v;
++            ggml_tensor * cur = ggml_flash_attn_ext(ctx0, q, kf, vf, mask, scale, 0.0f, 0.0f);
++            ggml_prec_set_acc(cur, GGML_PREC_F32);
++            return cur;
++        }
++
++        // Pure F32 GQA SDPA (no F16 cast, exact F32 accumulation)
++        ggml_tensor * kq = ggml_mul_mat(ctx0, k, q); // [n_kv, n_q, n_head]
++        ggml_prec_set_acc(kq, GGML_PREC_F32);
++        kq = ggml_soft_max_ext(ctx0, kq, mask, scale, 0.0f);
++
++        ggml_tensor * v_t = ggml_cont(ctx0, ggml_transpose(ctx0, v)); // [n_kv, D, n_head_kv]
++        ggml_tensor * kqv = ggml_mul_mat(ctx0, v_t, kq);              // [D, n_q, n_head]
++        ggml_prec_set_acc(kqv, GGML_PREC_F32);
++        return ggml_permute(ctx0, kqv, 0, 2, 1, 3);                   // [D, n_head, n_q]
++    }
++
++    graph(const llm_graph_params & params) : llm_graph_context(params) {
++        GGML_ASSERT(cparams.ctx_other != nullptr && "DFly2 requires target ctx_other");
++
++        const llama_model * model_tgt = llama_get_model(cparams.ctx_other);
++        const llama_kv_cache * kv_tgt = get_target_kv_cache(cparams.ctx_other);
++        GGML_ASSERT(model_tgt->tok_embd != nullptr);
++        GGML_ASSERT(model_tgt->output_norm != nullptr);
++        GGML_ASSERT(kv_tgt != nullptr && "DFly2 requires target attention KV cache");
++
++        const int64_t gamma       = hparams.dfly2_gamma;
++        const int64_t n_draft     = (hparams.dfly2_causal_attn && ubatch.n_tokens > 0 && ubatch.n_tokens <= (uint32_t) gamma)
++            ? (int64_t) ubatch.n_tokens
++            : gamma;
++        const int64_t l_blk       = 1 + n_draft;
++        const int64_t head_dim    = hparams.n_embd_head_k(0);
++        const int64_t n_embd_gqa  = head_dim * n_head_kv;
++        const float   kq_scale    = 1.0f / sqrtf((float) head_dim);
++        const uint32_t ci         = std::min<uint32_t>(hparams.dfly2_context_corr_layer, (uint32_t) n_layer - 1);
++        const bool    is_reserve  = (params.layer_inp_src == nullptr);
++        const bool    use_f16_msk = cparams.flash_attn;
++        const ggml_type mask_type = use_f16_msk ? GGML_TYPE_F16 : GGML_TYPE_F32;
++
++        const uint32_t seq_stream = is_reserve ? 0 : kv_tgt->get_stream(params.dfly2_seq_id);
++        const int64_t n_ctx_alloc = compute_dfly2_n_ctx_alloc(
++                hparams, cparams.ctx_other, kv_tgt,
++                params.dfly2_seq_id, params.dfly2_pos_anchor, params.dfly2_qsa_sel_row, is_reserve);
++        const int64_t n_total = n_ctx_alloc + l_blk;
++
++        // Register custom DFly2 graph inputs
++        auto inp = std::make_unique<llm_graph_input_dfly2>(
++                hparams, cparams.ctx_other, kv_tgt, n_draft, n_ctx_alloc, seq_stream, use_f16_msk, is_reserve);
++        inp->seq_id        = params.dfly2_seq_id;
++        inp->pos_anchor    = params.dfly2_pos_anchor;
++        inp->anchor_tok_id = params.dfly2_anchor_tok;
++        inp->h_prev_row    = params.dfly2_h_prev_row;
++        inp->qsa_sel_row   = params.dfly2_qsa_sel_row;
++
++        inp->anchor_emb_inp = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd, 1);
++        ggml_set_input(inp->anchor_emb_inp);
++
++        inp->pos_blk = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, l_blk);
++        ggml_set_input(inp->pos_blk);
++
++        if (params.layer_inp_src != nullptr) {
++            inp->h_prev_row_t = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, 1);
++            ggml_set_input(inp->h_prev_row_t);
++        }
++
++        inp->ctx_cells.resize(n_layer);
++        inp->blk_masks.resize(n_layer);
++        for (int il = 0; il < n_layer; ++il) {
++            inp->ctx_cells[il] = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_ctx_alloc);
++            ggml_set_input(inp->ctx_cells[il]);
++
++            inp->blk_masks[il] = ggml_new_tensor_2d(ctx0, mask_type, n_total, l_blk);
++            ggml_set_input(inp->blk_masks[il]);
++        }
++
++        inp->corr_ctx_mask = ggml_new_tensor_2d(ctx0, mask_type, n_ctx_alloc, 1);
++        ggml_set_input(inp->corr_ctx_mask);
++
++        auto * inp_ptr = inp.get();
++        res->add_input(std::move(inp));
++
++        const auto & m = static_cast<const llama_model_dfly2 &>(model);
++
++        // 1. Anchor embedding + broadcast last-hidden injection
++        ggml_tensor * anchor_emb = inp_ptr->anchor_emb_inp; // F32 [n_embd, 1]
++        ggml_tensor * h_prev     = (params.layer_inp_src != nullptr)
++            ? ggml_get_rows(ctx0, params.layer_inp_src, inp_ptr->h_prev_row_t)
++            : anchor_emb; // F32 [n_embd, 1]
++
++        ggml_tensor * norm_e = build_norm(anchor_emb, m.inj_norm_emb, nullptr, LLM_NORM_RMS, -1);
++        ggml_tensor * norm_h = build_norm(h_prev,     m.inj_norm_hid, nullptr, LLM_NORM_RMS, -1);
++        ggml_tensor * inj_in = ggml_concat(ctx0, norm_e, norm_h, 0);              // [2*n_embd, 1]
++        ggml_tensor * fused  = mul_mat_f32(m.inj_proj, inj_in);                   // [n_embd, 1]
++
++        ggml_tensor * anchor = ggml_add(ctx0, anchor_emb, ggml_mul(ctx0, fused, m.inj_gate));
++        ggml_tensor * masks  = (n_draft == gamma)
++            ? m.mask_emb
++            : ggml_cont(ctx0, ggml_view_2d(ctx0, m.mask_emb, n_embd, n_draft, m.mask_emb->nb[1], 0)); // [n_embd, n_draft]
++        if (m.inj_mask_gate) {
++            ggml_tensor * mask_delta = ggml_mul(ctx0, fused, m.inj_mask_gate); // [n_embd, 1]
++            masks = ggml_add(ctx0, masks, mask_delta);
++        }
++
++        ggml_tensor * h = ggml_concat(ctx0, anchor, masks, 1); // F32 [n_embd, l_blk]
++        cb(h, "dfly2_inp", -1);
++
++        // Keep gathered context K/V for the correction layer
++        ggml_tensor * corr_ctx_k = nullptr; // [head_dim, n_ctx_alloc, n_head_kv]
++        ggml_tensor * corr_ctx_v = nullptr; // [head_dim, n_ctx_alloc, n_head_kv]
++
++        const uint32_t kv_size = kv_tgt->get_size();
++        const bool v_trans     = kv_tgt->is_v_trans();
++        const auto k_rots      = kv_tgt->get_k_rot();
++        const auto v_rots      = kv_tgt->get_v_rot();
++
++        // 2. Backbone: 5 DFly2Layer blocks sharing target's paired-layer KV cache
++        for (int il = 0; il < n_layer; ++il) {
++            const auto & layer = model.layers[il];
++            const int32_t il_tgt = hparams.dfly2_paired_layers[il];
++
++            ggml_tensor * residual = h;
++            ggml_tensor * hn = build_norm(h, layer.attn_norm, nullptr, LLM_NORM_RMS, il);
++
++            ggml_tensor * q_raw = mul_mat_f32(layer.wq, hn);
++            ggml_tensor * q_cur = nullptr;
++            ggml_tensor * gate  = nullptr;
++
++            if (hparams.dfly2_output_gate) {
++                q_cur = ggml_view_3d(ctx0, q_raw, head_dim, n_head, l_blk,
++                        ggml_element_size(q_raw) * head_dim * 2,
++                        ggml_element_size(q_raw) * head_dim * 2 * n_head, 0);
++                q_cur = ggml_cont(ctx0, q_cur);
++
++                gate = ggml_view_3d(ctx0, q_raw, head_dim, n_head, l_blk,
++                        ggml_element_size(q_raw) * head_dim * 2,
++                        ggml_element_size(q_raw) * head_dim * 2 * n_head,
++                        ggml_element_size(q_raw) * head_dim);
++                gate = ggml_cont_2d(ctx0, gate, head_dim * n_head, l_blk);
++            } else {
++                q_cur = ggml_reshape_3d(ctx0, q_raw, head_dim, n_head, l_blk);
++            }
++
++            q_cur = build_norm(q_cur, layer.attn_q_norm, nullptr, LLM_NORM_RMS, il);
++            q_cur = build_rope_dfly2(q_cur, inp_ptr->pos_blk);
++            q_cur = ggml_permute(ctx0, q_cur, 0, 2, 1, 3); // [head_dim, l_blk, n_head]
++
++            ggml_tensor * k_blk = ggml_reshape_3d(ctx0, mul_mat_f32(layer.wk, hn), head_dim, n_head_kv, l_blk);
++            k_blk = build_norm(k_blk, layer.attn_k_norm, nullptr, LLM_NORM_RMS, il);
++            k_blk = build_rope_dfly2(k_blk, inp_ptr->pos_blk);
++            k_blk = ggml_permute(ctx0, k_blk, 0, 2, 1, 3); // [head_dim, l_blk, n_head_kv]
++
++            ggml_tensor * v_blk = ggml_reshape_3d(ctx0, mul_mat_f32(layer.wv, hn), head_dim, n_head_kv, l_blk);
++            v_blk = ggml_permute(ctx0, v_blk, 0, 2, 1, 3); // [head_dim, l_blk, n_head_kv]
++
++            // Gather target paired-layer K/V rows (automatically dequantizes F16/Q8_0/etc. -> F32)
++            ggml_tensor * k_store = kv_tgt->get_k_storage(il_tgt);
++            ggml_tensor * v_store = kv_tgt->get_v_storage(il_tgt);
++            GGML_ASSERT(k_store != nullptr && v_store != nullptr);
++
++            ggml_tensor * k_stream = ggml_view_2d(ctx0, k_store, n_embd_gqa, kv_size,
++                    k_store->nb[1], seq_stream * k_store->nb[2]);
++            ggml_tensor * k_tgt = ggml_get_rows(ctx0, k_stream, inp_ptr->ctx_cells[il]); // F32 [n_embd_gqa, n_ctx_alloc]
++            k_tgt = ggml_reshape_3d(ctx0, k_tgt, head_dim, n_head_kv, n_ctx_alloc);
++            if ((size_t) il_tgt < k_rots.size() && k_rots[il_tgt]) {
++                k_tgt = llama_mul_mat_hadamard(ctx0, k_tgt, k_rots[il_tgt]);
++            }
++            k_tgt = ggml_permute(ctx0, k_tgt, 0, 2, 1, 3); // [head_dim, n_ctx_alloc, n_head_kv]
++
++            ggml_tensor * v_stream = nullptr;
++            if (!v_trans) {
++                v_stream = ggml_view_2d(ctx0, v_store, n_embd_gqa, kv_size,
++                        v_store->nb[1], seq_stream * v_store->nb[2]);
++            } else {
++                v_stream = ggml_view_2d(ctx0, v_store, kv_size, n_embd_gqa,
++                        v_store->nb[1], seq_stream * v_store->nb[2]);
++                v_stream = ggml_cont(ctx0, ggml_transpose(ctx0, v_stream));
++            }
++            ggml_tensor * v_tgt = ggml_get_rows(ctx0, v_stream, inp_ptr->ctx_cells[il]); // F32 [n_embd_gqa, n_ctx_alloc]
++            v_tgt = ggml_reshape_3d(ctx0, v_tgt, head_dim, n_head_kv, n_ctx_alloc);
++            if ((size_t) il_tgt < v_rots.size() && v_rots[il_tgt]) {
++                v_tgt = llama_mul_mat_hadamard(ctx0, v_tgt, v_rots[il_tgt]);
++            }
++            v_tgt = ggml_permute(ctx0, v_tgt, 0, 2, 1, 3); // [head_dim, n_ctx_alloc, n_head_kv]
++
++            if ((uint32_t) il == ci) {
++                corr_ctx_k = ggml_cont(ctx0, k_tgt);
++                corr_ctx_v = ggml_cont(ctx0, v_tgt);
++            }
++
++            ggml_tensor * k_all = ggml_concat(ctx0, ggml_cont(ctx0, k_tgt), ggml_cont(ctx0, k_blk), 1); // [head_dim, n_total, n_head_kv]
++            ggml_tensor * v_all = ggml_concat(ctx0, ggml_cont(ctx0, v_tgt), ggml_cont(ctx0, v_blk), 1);
++
++            ggml_tensor * attn_out = build_gqa_attn(q_cur, k_all, v_all, inp_ptr->blk_masks[il], kq_scale);
++            attn_out = ggml_reshape_2d(ctx0, ggml_cont(ctx0, attn_out), head_dim * n_head, l_blk);
++            if (gate) {
++                attn_out = ggml_mul(ctx0, attn_out, ggml_sigmoid(ctx0, gate));
++            }
++
++            h = ggml_add(ctx0, residual, mul_mat_f32(layer.wo, attn_out));
++
++            // SwiGLU FFN
++            ggml_tensor * fn = build_norm(h, layer.ffn_norm, nullptr, LLM_NORM_RMS, il);
++            ggml_tensor * fg = ggml_silu(ctx0, mul_mat_f32(layer.ffn_gate, fn));
++            ggml_tensor * fu = mul_mat_f32(layer.ffn_up, fn);
++            ggml_tensor * fd = mul_mat_f32(layer.ffn_down, ggml_mul(ctx0, fg, fu));
++            h = ggml_add(ctx0, h, fd);
++            cb(h, "dfly2_l_out", il);
++        }
++
++        // 3. IntraBlockCorrection: precompute block K/V once from backbone hidden states
++        ggml_tensor * k_pre = ggml_reshape_3d(ctx0, mul_mat_f32(m.corr_k_blk_proj, h), head_dim, n_head_kv, l_blk);
++        k_pre = build_norm(k_pre, m.corr_k_blk_norm, nullptr, LLM_NORM_RMS, -1);
++        k_pre = build_rope_dfly2(k_pre, inp_ptr->pos_blk);
++        k_pre = ggml_cont(ctx0, ggml_permute(ctx0, k_pre, 0, 2, 1, 3)); // [head_dim, l_blk, n_head_kv]
++
++        ggml_tensor * v_pre = ggml_reshape_3d(ctx0, mul_mat_f32(m.corr_v_blk_proj, h), head_dim, n_head_kv, l_blk);
++        v_pre = ggml_cont(ctx0, ggml_permute(ctx0, v_pre, 0, 2, 1, 3)); // [head_dim, l_blk, n_head_kv]
++
++        ggml_tensor * lm_head_w = params.dfly2_lm_head  ? params.dfly2_lm_head  : model_tgt->output;
++        ggml_tensor * emb_w     = params.dfly2_tok_embd ? params.dfly2_tok_embd : model_tgt->tok_embd;
++        const bool    emb_is_dft = (params.dfly2_tok_embd != nullptr);
++        ggml_tensor * d2t_f32   = ggml_cast(ctx0, ggml_reshape_2d(ctx0, m.d2t, 1, m.d2t->ne[0]), GGML_TYPE_F32); // F32 [1, n_vocab_dft]
++
++        ggml_tensor * prev_idx     = nullptr; // I32 [1] (draft idx if emb_is_dft else target tok id)
++        ggml_tensor * draft_h_all  = nullptr; // F32 [n_embd, gamma]
++        ggml_tensor * tok_ids_all  = nullptr; // F32 [1, gamma]
++
++        // Autoregressive slot-by-slot rollout (slots 1..n_draft) in-graph, matching model.py rollout_autoregressive
++        for (int64_t slot = 1; slot <= n_draft; ++slot) {
++            ggml_tensor * h_k = ggml_cont(ctx0, ggml_view_2d(ctx0, h, n_embd, 1, h->nb[1], slot * h->nb[1]));
++            ggml_tensor * prev_emb = (slot == 1)
++                ? anchor_emb
++                : ggml_get_rows(ctx0, emb_w, prev_idx);
++
++            ggml_tensor * z = ggml_concat(ctx0,
++                    build_norm(h_k,      m.corr_norm_h, nullptr, LLM_NORM_RMS, -1),
++                    build_norm(prev_emb, m.corr_norm_e, nullptr, LLM_NORM_RMS, -1), 0); // [2*n_embd, 1]
++
++            // SwiGLU refinement
++            ggml_tensor * sg = ggml_silu(ctx0, mul_mat_f32(m.corr_swiglu_gate, z));
++            ggml_tensor * su = mul_mat_f32(m.corr_swiglu_up, z);
++            ggml_tensor * out = ggml_add(ctx0, h_k, mul_mat_f32(m.corr_swiglu_down, ggml_mul(ctx0, sg, su)));
++
++            // Context cross-attention + block prefix attention
++            ggml_tensor * pos_slot = ggml_view_1d(ctx0, inp_ptr->pos_blk, 1, slot * inp_ptr->pos_blk->nb[0]);
++            ggml_tensor * q_c = ggml_reshape_3d(ctx0, mul_mat_f32(m.corr_q_proj, z), head_dim, n_head, 1);
++            q_c = build_norm(q_c, m.corr_q_norm, nullptr, LLM_NORM_RMS, -1);
++            q_c = build_rope_dfly2(q_c, pos_slot);
++            q_c = ggml_permute(ctx0, q_c, 0, 2, 1, 3); // [head_dim, 1, n_head]
++
++            ggml_tensor * ctx_attn = build_gqa_attn(q_c, corr_ctx_k, corr_ctx_v, inp_ptr->corr_ctx_mask, kq_scale); // [head_dim, n_head, 1]
++
++            // Prefix slice 0..slot (slot + 1 tokens) in pure F32
++            ggml_tensor * k_pre_s = ggml_cont(ctx0, ggml_view_3d(ctx0, k_pre, head_dim, slot + 1, n_head_kv,
++                    k_pre->nb[1], k_pre->nb[2], 0));
++            ggml_tensor * v_pre_s = ggml_cont(ctx0, ggml_view_3d(ctx0, v_pre, head_dim, slot + 1, n_head_kv,
++                    v_pre->nb[1], v_pre->nb[2], 0));
++            ggml_tensor * pre_attn = build_gqa_attn(q_c, k_pre_s, v_pre_s, nullptr, kq_scale, /*force_f32_sdpa=*/ true);
++
++            // Per-head gate: tanh(block_gate(z) + block_gate_bias[:, slot])
++            ggml_tensor * gate_lin = mul_mat_f32(m.corr_block_gate, z); // [n_head, 1]
++            ggml_tensor * gate_b   = ggml_cont_1d(ctx0,
++                    ggml_view_2d(ctx0, m.corr_block_gate_bias, 1, n_head,
++                            m.corr_block_gate_bias->nb[1], slot * m.corr_block_gate_bias->nb[0]),
++                    n_head); // [n_head]
++            ggml_tensor * g = ggml_tanh(ctx0, ggml_add(ctx0, gate_lin, gate_b)); // [n_head, 1]
++            g = ggml_reshape_3d(ctx0, g, 1, n_head, 1);
++
++            ggml_tensor * combined = ggml_add(ctx0, ctx_attn, ggml_mul(ctx0, pre_attn, g)); // [head_dim, n_head, 1]
++            combined = ggml_reshape_2d(ctx0, ggml_cont(ctx0, combined), head_dim * n_head, 1);
++
++            ggml_tensor * h_s = ggml_add(ctx0, out, mul_mat_f32(m.corr_o_proj, combined)); // [n_embd, 1]
++
++            // Target output_norm + reduced 48k LM head -> greedy argmax -> d2t target token ID
++            ggml_tensor * hn_s     = build_norm(h_s, model_tgt->output_norm, nullptr, LLM_NORM_RMS, -1);
++            ggml_tensor * logits_s = mul_mat_f32(lm_head_w, hn_s); // [n_vocab_dft, 1]
++            ggml_tensor * dft_idx  = ggml_argmax(ctx0, logits_s);  // I32 [1]
++
++            // Look up target token ID from d2t (exact in F32 for all 24-bit vocab IDs)
++            ggml_tensor * tgt_tok_f32 = ggml_get_rows(ctx0, d2t_f32, dft_idx); // F32 [1, 1]
++            prev_idx = emb_is_dft ? dft_idx : ggml_reshape_1d(ctx0, ggml_cast(ctx0, tgt_tok_f32, GGML_TYPE_I32), 1);
++
++            draft_h_all = draft_h_all ? ggml_concat(ctx0, draft_h_all, h_s, 1)         : h_s;
++            tok_ids_all = tok_ids_all ? ggml_concat(ctx0, tok_ids_all, tgt_tok_f32, 1) : tgt_tok_f32;
++        }
++
++        // 4. AcceptRatePredictor (confidence head): L2 norm -> linear -> sigmoid
++        ggml_tensor * conf_probs = nullptr; // F32 [1, n_draft]
++        if (hparams.dfly2_conf_enabled && m.conf_proj_w && m.conf_proj_b) {
++            ggml_tensor * feat = ggml_l2_norm(ctx0, draft_h_all, hparams.f_norm_rms_eps);
++            ggml_tensor * conf_logits = ggml_add(ctx0, mul_mat_f32(m.conf_proj_w, feat), m.conf_proj_b);
++            conf_probs = ggml_sigmoid(ctx0, conf_logits); // [1, n_draft]
++        } else {
++            conf_probs = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 1, n_draft), 1.0f);
++        }
++
++        // Pack [target_tok_id, conf_prob, 0, ...] into res->t_h_nextn [n_embd, n_draft]
++        ggml_tensor * packed = ggml_concat(ctx0, tok_ids_all, conf_probs, 0); // [2, n_draft]
++        packed = ggml_pad(ctx0, packed, n_embd - 2, 0, 0, 0);                 // [n_embd, n_draft]
++
++        cb(packed, "dfly2_packed", -1);
++
++        res->t_h_nextn = packed;
++        res->t_logits  = nullptr;
++        ggml_build_forward_expand(gf, packed);
++    }
++};
++
++std::unique_ptr<llm_graph_context> llama_model_dfly2::build_arch_graph(const llm_graph_params & params) const {
++    return std::make_unique<graph>(params);
++}
+diff --git a/src/models/models.h b/src/models/models.h
+index a568d70b6..28b4c60fd 100644
+--- a/src/models/models.h
++++ b/src/models/models.h
+@@ -1662,6 +1662,40 @@ struct llama_model_eagle3 : public llama_model_base {
+     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
+ };
+ 
++struct llama_model_dfly2 : public llama_model_base {
++    llama_model_dfly2(const struct llama_model_params & params) : llama_model_base(params) {}
++    void load_arch_hparams(llama_model_loader & ml) override;
++    void load_arch_tensors(llama_model_loader & ml) override;
++    std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
++
++    ggml_tensor * mask_emb             = nullptr;
++    ggml_tensor * inj_norm_emb         = nullptr;
++    ggml_tensor * inj_norm_hid         = nullptr;
++    ggml_tensor * inj_proj             = nullptr;
++    ggml_tensor * inj_gate             = nullptr;
++    ggml_tensor * inj_mask_gate        = nullptr;
++
++    ggml_tensor * corr_norm_h          = nullptr;
++    ggml_tensor * corr_norm_e          = nullptr;
++    ggml_tensor * corr_swiglu_gate     = nullptr;
++    ggml_tensor * corr_swiglu_up       = nullptr;
++    ggml_tensor * corr_swiglu_down     = nullptr;
++    ggml_tensor * corr_q_proj          = nullptr;
++    ggml_tensor * corr_q_norm          = nullptr;
++    ggml_tensor * corr_k_blk_proj      = nullptr;
++    ggml_tensor * corr_v_blk_proj      = nullptr;
++    ggml_tensor * corr_k_blk_norm      = nullptr;
++    ggml_tensor * corr_block_gate      = nullptr;
++    ggml_tensor * corr_block_gate_bias = nullptr;
++    ggml_tensor * corr_o_proj          = nullptr;
++
++    ggml_tensor * conf_proj_w          = nullptr;
++    ggml_tensor * conf_proj_b          = nullptr;
++    ggml_tensor * d2t                  = nullptr;
++
++    struct graph;
++};
++
+ struct llama_model_dflash : public llama_model_base {
+     llama_model_dflash(const struct llama_model_params & params) : llama_model_base(params) {}
+     void load_arch_hparams(llama_model_loader & ml) override;
+diff --git a/src/models/qsa.cpp b/src/models/qsa.cpp
+index f8b708930..9324fedae 100644
+--- a/src/models/qsa.cpp
++++ b/src/models/qsa.cpp
+@@ -265,6 +265,43 @@ ggml_tensor * llm_build_qsa_base::build_qsa_sel(
+     ggml_tensor * top_k = ggml_top_k(ctx0, score, n_top_pool); // [n_top_pool, n_tokens], unordered
+     cb(top_k, "indexer_top_k", il);
+ 
++    // Export selected cell indices [n_sel, n_tokens] (-1 for invalid/duplicate slots) when requested (e.g. DFly2 drafter).
++    if (il >= 0 && (size_t) il < cparams.output_qsa_sel.size() && cparams.output_qsa_sel[il] && !inp_kpool->dense_pick) {
++        const int64_t n_kv = inp_kpool->n_kv;
++
++        ggml_tensor * sel_top = ggml_reshape_2d(ctx0,
++                ggml_get_rows(ctx0, inp_kpool->pool_idxs, ggml_reshape_1d(ctx0, top_k, n_top_pool*n_tokens)),
++                kpool*n_top_pool, n_tokens); // I32 [kpool*n_top_pool, n_tokens]
++
++        ggml_tensor * top_score = ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, score, 1, n_pool, n_tokens), top_k); // F32 [1, n_top_pool, n_tokens]
++        ggml_tensor * live_pool = ggml_clamp(ctx0, ggml_scale_bias(ctx0, top_score, 1.0f, 1.0f), 0.0f, 1.0f);
++        live_pool = ggml_reshape_2d(ctx0, ggml_repeat_4d(ctx0, live_pool, kpool, n_top_pool, n_tokens, 1), kpool*n_top_pool, n_tokens);
++
++        ggml_tensor * tail_f    = ggml_cast(ctx0, inp_kpool->tail_idxs, GGML_TYPE_F32); // [n_tail, n_tokens]
++        ggml_tensor * live_tail = ggml_clamp(ctx0, ggml_scale_bias(ctx0, tail_f, -1.0f, (float) n_kv), 0.0f, 1.0f);
++
++        if (hparams.indexer_kpool_own_block && inp_kpool->n_tail > 0) {
++            ggml_tensor * tail0     = ggml_view_2d(ctx0, tail_f, 1, n_tokens, tail_f->nb[1], 0);
++            ggml_tensor * sel_top_f = ggml_cast(ctx0, sel_top, GGML_TYPE_F32);
++            ggml_tensor * eq0       = ggml_clamp(ctx0,
++                    ggml_scale_bias(ctx0, ggml_abs(ctx0, ggml_sub(ctx0, sel_top_f, tail0)), -1.0f, 1.0f), 0.0f, 1.0f);
++            ggml_tensor * not_dup   = ggml_scale_bias(ctx0, ggml_clamp(ctx0, ggml_sum_rows(ctx0, eq0), 0.0f, 1.0f), -1.0f, 1.0f);
++            live_tail = ggml_mul(ctx0, live_tail, not_dup);
++        }
++
++        ggml_tensor * sel_all  = ggml_concat(ctx0, sel_top, inp_kpool->tail_idxs, 0); // I32 [n_sel, n_tokens]
++        ggml_tensor * live_all = ggml_concat(ctx0, live_pool, live_tail, 0);          // F32 [n_sel, n_tokens]
++
++        // live == 1 -> sel_all; live == 0 -> -1
++        ggml_tensor * sel_out = ggml_cast(ctx0,
++                ggml_scale_bias(ctx0,
++                    ggml_mul(ctx0, ggml_scale_bias(ctx0, ggml_cast(ctx0, sel_all, GGML_TYPE_F32), 1.0f, 1.0f), live_all),
++                    1.0f, -1.0f),
++                GGML_TYPE_I32);
++        res->t_qsa_sel[il] = sel_out;
++        ggml_build_forward_expand(gf, sel_out);
++    }
++
+     // flash attention requires an f16 mask
+     const ggml_type type_mask = cparams.flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32;
+ 
+diff --git a/src/models/qwen35.cpp b/src/models/qwen35.cpp
+index 1bb0e25e4..fbe8b902e 100644
+--- a/src/models/qwen35.cpp
++++ b/src/models/qwen35.cpp
+@@ -258,6 +258,8 @@ llama_model_qwen35::graph::graph(const llm_graph_params & params) :
+     ggml_tensor * inp_pos     = build_inp_pos();
+     ggml_tensor * inp_out_ids = build_inp_out_ids();
+ 
++    const bool extract_final_inp = cparams.embeddings_layer_inp[n_layer];
++
+     // MTP/NextN layers are loaded as extra decoder blocks but not executed in the main pass.
+     for (int il = 0; il < n_layer; ++il) {
+         res->t_layer_inp[il] = inpL;
+@@ -278,7 +280,7 @@ llama_model_qwen35::graph::graph(const llm_graph_params & params) :
+             cur = build_layer_attn(inp->get_attn(), mctx_hyb, inp_kpool, cur, inp_pos, il);
+         }
+ 
+-        if (il == n_layer - 1 && crop_before_nextn(inp_out_ids)) {
++        if (il == n_layer - 1 && !extract_final_inp && crop_before_nextn(inp_out_ids)) {
+             cur   = ggml_get_rows(ctx0, cur,   inp_out_ids);
+             inpSA = ggml_get_rows(ctx0, inpSA, inp_out_ids);
+         }
+@@ -310,6 +312,14 @@ llama_model_qwen35::graph::graph(const llm_graph_params & params) :
+     }
+     cur = inpL;
+ 
++    if (extract_final_inp) {
++        res->t_layer_inp[n_layer] = cur;
++
++        if (crop_before_nextn(inp_out_ids)) {
++            cur = ggml_get_rows(ctx0, cur, inp_out_ids);
++        }
++    }
++
+     cur = build_norm(cur, model.output_norm, nullptr, LLM_NORM_RMS, -1);
+ 
+     cb(cur, "h_nextn", -1);
+-- 
+2.43.0
+
