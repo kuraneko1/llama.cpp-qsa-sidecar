@@ -90,7 +90,7 @@ Details are in [VERIFICATION.md](VERIFICATION.md).
 | Long-context Recall Grid (32k / 64k / 120k × 10/50/90%) | **Pass**: 9/9 (100%) on both `base-exact + sidecar` and dense (V100 32 GB, `-c 131072 -ctk q8_0 -ctv q8_0`) |
 | Multimodal (`llama-mtmd-cli`, short & >3k-tok prefix) | **Pass**: bit-identical output between dense and QSA sidecar |
 | `llama-bench --qsa-indexer` | **Pass**: dense/QSA sweep verified on CPU and V100 GPU |
-| All-generation build (`sm_70`–`120a`) | **In progress** (#2): `sm_70` and `sm_89` confirmed; 7-arch full build pending |
+| All-generation build (`sm_70`–`120a`, CUDA 12.9) | **Pass**: full 7-arch build completed with 0 non-deprecation warnings (`cuobjdump --list-elf` verified 153 ELFs each for `sm_70/75/80/86/89/90/120a`) |
 | Speed (V100 32 GB, `kv_rows` decode) | **Pass**: beats dense at 32k (`34.52` vs `33.04` t/s, **+4.5%**) and 64k (`33.56` vs `27.36` t/s, **+22.7%**) using only existing ggml ops; Turing+ & further indexer tuning tracked in #1 |
 
 ## License and references

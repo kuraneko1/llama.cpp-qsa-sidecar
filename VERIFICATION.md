@@ -103,8 +103,8 @@ Pre-`kv_rows` `nsys` kernel-time breakdown (V100 GPU1, `tg32`):
 
 On Volta, ggml's sparse-gather FA path (MMA f16) is not available, so FA runs full-length (`6.68 ms` vs `6.68 ms`) while the indexer adds `+3.25 ms/tok` at 32k (`k_get_rows_float_vec` `0.71 ms`, radix top-k `0.72 ms`, F32 q/k `mul_mat_vec_f` `0.43 ms`, score GEMM + mask `0.39 ms`, small ops `~0.6 ms`). Turing+ benchmarks and universal speedups (`ggml_flash_attn_ext_rows`, contiguous pooled key cache, small-op fusion) are tracked in issue #1.
 
-## 7. Build
+## 7. Build: pass
 
 - Native `sm_89` (CUDA 12.9): **pass**, zero warnings.
 - `sm_70` (V100): **pass**.
-- All 7 architectures (`70-real;75-real;80-real;86-real;89-real;90-real;120a-real`, CUDA 12.9): stopped partway at `123/591` (verified all 7 ELF archs present in built `.cu.o`); full completion tracked in issue #2.
+- All 7 architectures (`70-real;75-real;80-real;86-real;89-real;90-real;120a-real`, CUDA 12.9, including patches 0001–0005): **pass**, zero non-deprecation warnings. `cuobjdump --list-elf libggml-cuda.so` (`184 MiB`) confirmed **153 ELFs** for every target (`sm_70`, `sm_75`, `sm_80`, `sm_86`, `sm_89`, `sm_90`, `sm_120a`).
