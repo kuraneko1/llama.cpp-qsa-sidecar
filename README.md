@@ -24,8 +24,9 @@ Status: **work in progress.** Base + sidecar is bit-identical to the merged mode
 | 0002 | `model : Qwen Sparse Attention (QSA) for qwen35` — QSA path for qwen35, sharing helpers factored out of qwen4exp; qwen4exp builds the same graph as before |
 | 0003 | `convert, docs, tests : QSA indexer sidecar` — `convert_qsa_indexer_to_gguf.py`, `scripts/qsa-strip-indexer.py`, `docs/qsa-sidecar.md`, `tests/test-qsa-sidecar` |
 | 0004 | `llama-bench : support --qsa-indexer sidecar option` — `--qsa-indexer` / `LLAMA_ARG_QSA_INDEXER` support in `llama-bench` (supports sweeping dense vs QSA in one run) |
+| 0005 | `qsa : use ggml_flash_attn_ext_rows (kv_rows) for single-token decode` — passes selected cells directly to `ggml_flash_attn_ext_rows` on all CUDA generations (including Volta `sm_70`), CPU, and Vulkan; +22.7% faster than dense at 64k on V100 |
 
-29 files changed, +2025 / −342.
+30 files changed, +2106 / −347.
 
 ## Build
 
@@ -90,7 +91,7 @@ Details are in [VERIFICATION.md](VERIFICATION.md).
 | Multimodal (`llama-mtmd-cli`, short & >3k-tok prefix) | **Pass**: bit-identical output between dense and QSA sidecar |
 | `llama-bench --qsa-indexer` | **Pass**: dense/QSA sweep verified on CPU and V100 GPU |
 | All-generation build (`sm_70`–`120a`) | **In progress** (#2): `sm_70` and `sm_89` confirmed; 7-arch full build pending |
-| Speed | V100 profiled (#1): QSA is 6–9% slower than dense (Volta lacks sparse-gather FA; +3.25 ms/tok indexer at 32k); Turing+ bench & universal speedups tracked in #1 |
+| Speed (V100 32 GB, `kv_rows` decode) | **Pass**: beats dense at 32k (`34.52` vs `33.04` t/s, **+4.5%**) and 64k (`33.56` vs `27.36` t/s, **+22.7%**) using only existing ggml ops; Turing+ & further indexer tuning tracked in #1 |
 
 ## License and references
 

@@ -80,18 +80,20 @@ Passkey extraction across 3 depths (10%, 50%, 90%) × 3 context lengths (`32,301
 - `qwen4exp`, dense `qwen35`, and `qwen35moe`: every graph node identical before and after the patches.
 - Load-time validation: all 8 negative cases (merged + sidecar, target arch/embd/trunk mismatches, wrong shape, non-adapter file, missing file, etc.) rejected with clear errors.
 
-## 6. Speed and profiling (`llama-bench` + `nsys`, V100 32 GB, FA on, full offload)
+## 6. Speed and profiling (`llama-bench` + `nsys`, V100 32 GB GPU 0, FA on, full offload)
 
-| test | dense t/s | QSA t/s | QSA/dense |
-|---|---:|---:|---:|
-| pp512 | 804.5 | 793.5 | 0.99 |
-| tg128 | 37.98 | 35.55 | 0.94 |
-| pp512 @ d8192 | 731.9 | 711.5 | 0.97 |
-| tg128 @ d8192 | 35.85 | 32.92 | 0.92 |
-| pp512 @ d32768 | 576.9 | 556.5 | 0.96 |
-| tg128 @ d32768 | 30.52 | 27.64 | 0.91 |
+With patch `0005` (`ggml_flash_attn_ext_rows` / `kv_rows` for single-token decode, 100% existing ggml ops across all CUDA generations):
 
-`nsys` kernel-time breakdown (V100 GPU1, `tg32`):
+| test | dense (t/s) | QSA before `kv_rows` (t/s) | QSA + `kv_rows` (t/s) | QSA + `kv_rows` / dense |
+|---|---:|---:|---:|---:|
+| `tg128 @ d0` | 41.46 | 38.58 | 38.41 | 0.93× |
+| `tg128 @ d8192` | 38.86 | 35.47 | 35.63 | 0.92× |
+| `tg128 @ d32768` | 33.04 | 29.77 | **34.52** | **1.045× (+4.5%)** |
+| `tg128 @ d65536` | 27.36 | 24.81 | **33.56** | **1.227× (+22.7%)** |
+
+Parity check at ~10k context (`LLAMA_KV_ROWS_DISABLE=1` vs `0`): greedy 48-token output **bit-identical** (`PHOENIX-7741`).
+
+Pre-`kv_rows` `nsys` kernel-time breakdown (V100 GPU1, `tg32`):
 
 | metric | dense d0 | QSA d0 | dense 32k | QSA 32k |
 |---|---:|---:|---:|---:|

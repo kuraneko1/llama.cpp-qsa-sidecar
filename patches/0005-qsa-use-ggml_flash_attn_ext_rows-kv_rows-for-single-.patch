@@ -1,0 +1,166 @@
+From 352d27c1ca217db677ffd1761132ffce9ae42ce5 Mon Sep 17 00:00:00 2001
+From: kuraneko1 <98832587+kuraneko1@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 05:12:45 +0900
+Subject: [PATCH 5/5] qsa : use ggml_flash_attn_ext_rows (kv_rows) for
+ single-token decode
+
+---
+ ggml/src/ggml-cuda/fattn.cu | 14 +++++--
+ src/llama-context.cpp       |  2 +-
+ src/models/qsa.cpp          | 76 +++++++++++++++++++++++++++++++++++--
+ 3 files changed, 84 insertions(+), 8 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
+index f19ed6203..3693cae0a 100644
+--- a/ggml/src/ggml-cuda/fattn.cu
++++ b/ggml/src/ggml-cuda/fattn.cu
+@@ -767,20 +767,26 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
+ 
+     // without a bias only the MMA and vec kernels read K/V through kv_rows
+     if (kv_rows) {
+-        if (!(GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc) && mask)) {
++        if (!mask) {
+             return BEST_FATTN_KERNEL_NONE;
+         }
+         float logit_softcap = 0.0f;
+         memcpy(&logit_softcap, (const float *) KQV->op_params + 2, sizeof(float));
+ 
+-        // the vec kernel reads quantized/bf16/f8 K/V in place, the MMA kernel would convert the whole cache to f16
+-        // only for K/V pairs with a compiled vec kernel, the f16 fallback of the vec kernel also converts the whole cache
++        const bool has_turing_mma = GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc);
++
++        // the vec kernel reads K/V through kv_rows on all CUDA generations; on Turing+ prefer it for
++        // non-F16 KV caches (MMA would convert the whole cache to f16), and on pre-Turing use it directly.
+         const bool vec_rows = n_kv % FATTN_KQ_STRIDE == 0 &&
+-            (K->type != GGML_TYPE_F16 || V->type != GGML_TYPE_F16) && K->type != GGML_TYPE_F32 && V->type != GGML_TYPE_F32 &&
++            (!has_turing_mma || K->type != GGML_TYPE_F16 || V->type != GGML_TYPE_F16) &&
++            K->type != GGML_TYPE_F32 && V->type != GGML_TYPE_F32 &&
+             Q->ne[1] == 1 && logit_softcap == 0.0f && ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type) != nullptr;
+         if (vec_rows) {
+             return BEST_FATTN_KERNEL_VEC;
+         }
++        if (!has_turing_mma) {
++            return BEST_FATTN_KERNEL_NONE;
++        }
+         return Q->ne[0] != 40 && Q->ne[0] != 72 ? BEST_FATTN_KERNEL_MMA_F16 : BEST_FATTN_KERNEL_NONE;
+     }
+ 
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index cbac125e4..5fa187105 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -362,7 +362,7 @@ llama_context::llama_context(
+ 
+         const char * LLAMA_KV_ROWS_DISABLE = getenv("LLAMA_KV_ROWS_DISABLE");
+         if (!LLAMA_KV_ROWS_DISABLE) {
+-            cparams.auto_fkvr = cparams.kv_unified;
++            cparams.auto_fkvr = cparams.kv_unified || hparams.indexer_kpool_own_block;
+         } else {
+             LLAMA_LOG_INFO("%s: LLAMA_KV_ROWS_DISABLE set, disabling kv_rows\n", __func__);
+             cparams.auto_fkvr = false;
+diff --git a/src/models/qsa.cpp b/src/models/qsa.cpp
+index ae05009cf..f8b708930 100644
+--- a/src/models/qsa.cpp
++++ b/src/models/qsa.cpp
+@@ -78,6 +78,9 @@ public:
+     ggml_tensor * dense_pick    = nullptr; // I32 [n_tokens]       row of [sel | dense mask] each token takes
+     llm_attn_mask dense_mask;              // the standard causal mask over the attention cache
+ 
++    // set by build_qsa_sel when decode uses ggml_flash_attn_ext_rows (kv_rows) instead of a full-context mask
++    ggml_tensor * kv_rows       = nullptr; // I32 [n_sel_pad, 1]
++
+     const llama_memory_hybrid_idx_context * mctx;
+     const uint32_t kpool;
+     const bool     causal_attn;
+@@ -265,6 +268,65 @@ ggml_tensor * llm_build_qsa_base::build_qsa_sel(
+     // flash attention requires an f16 mask
+     const ggml_type type_mask = cparams.flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32;
+ 
++    inp_kpool->kv_rows = nullptr;
++
++    // Single-token decode beyond the selection budget: pass the selected cell indices directly to
++    // ggml_flash_attn_ext_rows (kv_rows) instead of scattering a full [n_kv, 1] mask. Works on all
++    // CUDA generations (including Volta sm_70), CPU, and Vulkan using only existing ggml ops.
++    const int64_t n_sel_pad = GGML_PAD(inp_kpool->n_sel, 256);
++    if (hparams.indexer_kpool_own_block
++            && cparams.flash_attn
++            && cparams.fused_kv_rows
++            && n_tokens == 1
++            && !inp_kpool->dense_pick
++            && inp_kpool->n_kv > n_sel_pad) {
++        const int64_t n_kv = inp_kpool->n_kv;
++
++        ggml_tensor * sel_top = ggml_reshape_1d(ctx0,
++                ggml_get_rows(ctx0, inp_kpool->pool_idxs, ggml_reshape_1d(ctx0, top_k, n_top_pool)),
++                kpool*n_top_pool); // I32 [kpool*n_top_pool]
++        ggml_tensor * tail = ggml_reshape_1d(ctx0, inp_kpool->tail_idxs, inp_kpool->n_tail); // I32 [n_tail]
++
++        ggml_tensor * top_score = ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, score, 1, n_pool),
++                ggml_reshape_1d(ctx0, top_k, n_top_pool)); // F32 [1, n_top_pool]
++        ggml_tensor * live_pool = ggml_clamp(ctx0, ggml_scale_bias(ctx0, top_score, 1.0f, 1.0f), 0.0f, 1.0f);
++        live_pool = ggml_reshape_1d(ctx0, ggml_repeat_4d(ctx0, live_pool, kpool, n_top_pool, 1, 1), kpool*n_top_pool);
++
++        ggml_tensor * tail_f    = ggml_cast(ctx0, tail, GGML_TYPE_F32);
++        ggml_tensor * live_tail = ggml_clamp(ctx0, ggml_scale_bias(ctx0, tail_f, -1.0f, (float) n_kv), 0.0f, 1.0f);
++
++        // If the query's own block completed at this step and was also picked by top_k,
++        // suppress the duplicate tail entries so those cells are not double-counted in softmax.
++        ggml_tensor * tail0     = ggml_view_1d(ctx0, tail_f, 1, 0);
++        ggml_tensor * sel_top_f = ggml_cast(ctx0, sel_top, GGML_TYPE_F32);
++        ggml_tensor * eq0       = ggml_clamp(ctx0,
++                ggml_scale_bias(ctx0, ggml_abs(ctx0, ggml_sub(ctx0, sel_top_f, tail0)), -1.0f, 1.0f), 0.0f, 1.0f);
++        ggml_tensor * not_dup   = ggml_scale_bias(ctx0, ggml_clamp(ctx0, ggml_sum_rows(ctx0, eq0), 0.0f, 1.0f), -1.0f, 1.0f);
++        live_tail = ggml_mul(ctx0, live_tail, not_dup);
++
++        ggml_tensor * sel_idx = ggml_concat(ctx0, sel_top, tail, 0);        // I32 [n_sel]
++        ggml_tensor * live    = ggml_concat(ctx0, live_pool, live_tail, 0); // F32 [n_sel]
++
++        // Map dead slots to row 0 (safe in-bounds) and mask them with -inf via log(0) = -inf, log(1) = 0.
++        ggml_tensor * rows_live = ggml_cast(ctx0, ggml_mul(ctx0, ggml_cast(ctx0, sel_idx, GGML_TYPE_F32), live), GGML_TYPE_I32);
++        ggml_tensor * mask_live = ggml_cast(ctx0, ggml_log(ctx0, live), type_mask);
++
++        const int64_t n_pad = n_sel_pad - inp_kpool->n_sel;
++        ggml_tensor * kv_rows = rows_live;
++        ggml_tensor * mask    = mask_live;
++        if (n_pad > 0) {
++            ggml_tensor * pad_rows = ggml_cast(ctx0, ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, n_pad), 0.0f), GGML_TYPE_I32);
++            kv_rows = ggml_concat(ctx0, rows_live, pad_rows, 0);
++            mask    = ggml_concat(ctx0, mask_live, ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, type_mask, n_pad), -INFINITY), 0);
++        }
++
++        inp_kpool->kv_rows = ggml_reshape_2d(ctx0, kv_rows, n_sel_pad, 1);
++        mask               = ggml_reshape_2d(ctx0, mask, n_sel_pad, 1);
++        cb(inp_kpool->kv_rows, "indexer_kv_rows", il);
++        cb(mask, "indexer_sel", il);
++        return mask;
++    }
++
+     // tokens that attend densely take their row of the standard mask instead of the selection
+     auto route_dense = [&](ggml_tensor * sel) {
+         if (!inp_kpool->dense_pick) {
+@@ -403,11 +465,19 @@ ggml_tensor * llm_build_qsa_base::build_attn_qsa(
+ 
+     // the selection replaces the kq_mask: split it into the streams of the K view
+     const int64_t n_stream = k->ne[3];
+-    GGML_ASSERT(sel->ne[0] == k->ne[2] && sel->ne[1] % n_stream == 0);
+-    sel = ggml_reshape_4d(ctx0, sel, sel->ne[0], sel->ne[1]/n_stream, 1, n_stream);
++    ggml_tensor * kv_rows  = inp_kpool->kv_rows;
++    int64_t       n_kv_max = inp_kpool->n_kv_max();
++    if (kv_rows) {
++        GGML_ASSERT(n_stream == 1 && sel->ne[0] == kv_rows->ne[0] && sel->ne[1] == 1);
++        sel      = ggml_reshape_4d(ctx0, sel, sel->ne[0], 1, 1, 1);
++        n_kv_max = 0; // ggml_flash_attn_ext_rows already restricts K/V to kv_rows (use_sparse must be false)
++    } else {
++        GGML_ASSERT(sel->ne[0] == k->ne[2] && sel->ne[1] % n_stream == 0);
++        sel = ggml_reshape_4d(ctx0, sel, sel->ne[0], sel->ne[1]/n_stream, 1, n_stream);
++    }
+     cb(sel, "kq_mask_qsa", il);
+ 
+-    ggml_tensor * cur = build_attn_mha(q, k, v, sel, nullptr, nullptr, nullptr, nullptr, nullptr, inp_kpool->n_kv_max(), kq_scale, il);
++    ggml_tensor * cur = build_attn_mha(q, k, v, sel, kv_rows, nullptr, nullptr, nullptr, nullptr, n_kv_max, kq_scale, il);
+     cb(cur, "kqv_out", il);
+ 
+     // the rotation is its own inverse, so undo it on the value side of the output
+-- 
+2.43.0
+
