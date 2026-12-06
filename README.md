@@ -1,167 +1,95 @@
-[DFly2 Paper](https://arxiv.org/abs/2611.34776) | [QSA Paper](https://arxiv.org/abs/2608.30320) | [GGUF Sidecars](https://huggingface.co/higa2515/Qwen3.8-27B-QSA-DFly2-GGUF) | [BF16 Checkpoint](https://huggingface.co/higa2515/Qwen3.8-27B-QSA-DFly2) | [QSA Full GGUFs](https://huggingface.co/higa2515/Qwen3.8-27B-QSA-GGUF) | [Training Code](https://github.com/kuraneko1/qsa-dfly2) | [Verification Log](VERIFICATION.md) | [X](https://x.com/_ryu15_)
+# llama.cpp-qsa-sidecar
 
-# llama.cpp QSA & DFly2 Sidecar Patches
+> **Research Preview** — Clean patch series (`0001`–`0010`) on upstream `llama.cpp` (`b13004`, `a105b1924`) adding **Qwen Sparse Attention (QSA)** ([arXiv:2608.30320](https://arxiv.org/abs/2608.30320)) and **DFly2** ([arXiv:2611.34776](https://arxiv.org/abs/2611.34776)) sidecar speculative decoding using **strictly universal `ggml` ops** (zero GPU-specific CUDA kernels).
+> **Honest status:** On a single V100 32GB, DFly2 delivers **1.35×–1.47×** over QSA baseline, while Qwen3.8's built-in **MTP** (`blk.64`) remains faster today (**1.64×–1.65×**, zero extra weights).
+> **Why this repo exists:** It independently verifies that the DFly2 paper's **zero draft KV cache**, **zero draft prefill**, and **target KV + QSA Top-K sharing** work end-to-end in `llama.cpp`, providing a clean research baseline.
 
-> ## ⚠️ Research Preview — DFly2 Architecture Verification (Not Faster Than Built-in MTP Yet)
->
-> **The DFly2 sidecar in this repository is a research preview for architectural verification.**
-> At the current Step 3100 checkpoint and runtime state, **DFly2 (`55.63 t/s` @ 8k, `47.54 t/s` @ 27.4k) does not yet beat Qwen3.8-27B's built-in MTP head (`62.04 t/s` @ 8k, `54.79 t/s` @ 27.4k)**. For maximum out-of-the-box speed today, use `--spec-type draft-mtp`.
->
-> **What this release demonstrates:** it verifies the paper [*DFly2: Turbocharging Long-Context Speculative Decoding*](https://arxiv.org/abs/2611.34776) ([Tencent/AngelSpec](https://github.com/Tencent/AngelSpec)) end-to-end in `llama.cpp` — proving that **target KV-cache sharing (0 MiB draft KV)**, **QSA Top-K index sharing (zero draft indexer)**, **zero separate draft prefill**, and **Hadamard-rotated `q8_0` KV compatibility** work cleanly in a single `splits = 1` graph using strictly universal `ggml` ops.
+- **Pre-converted GGUF sidecars:** [`higa2515/Qwen3.8-27B-QSA-DFly2-GGUF`](https://huggingface.co/higa2515/Qwen3.8-27B-QSA-DFly2-GGUF)
+- **BF16 Step 3100 checkpoint:** [`higa2515/Qwen3.8-27B-QSA-DFly2`](https://huggingface.co/higa2515/Qwen3.8-27B-QSA-DFly2)
+- **Base QSA GGUF:** [`higa2515/Qwen3.8-27B-QSA-GGUF`](https://huggingface.co/higa2515/Qwen3.8-27B-QSA-GGUF) · **Training code:** [`kuraneko1/qsa-dfly2`](https://github.com/kuraneko1/qsa-dfly2)
 
-[![llama.cpp](https://img.shields.io/badge/llama.cpp-b13004%20(a105b1924)-1f6feb)](https://github.com/ggml-org/llama.cpp)
-[![GGUF](https://img.shields.io/badge/Hugging%20Face-Qwen3.8--27B--QSA--DFly2--GGUF-ff9d00)](https://huggingface.co/higa2515/Qwen3.8-27B-QSA-DFly2-GGUF)
-[![Checkpoint](https://img.shields.io/badge/Checkpoint-Qwen3.8--27B--QSA--DFly2%20(Step%203100)-8250df)](https://huggingface.co/higa2515/Qwen3.8-27B-QSA-DFly2)
-[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+## Patch Series (`0001`–`0010`, `b13004` / `a105b1924`)
 
-Patches (`0001`–`0010`) for [llama.cpp](https://github.com/ggml-org/llama.cpp) tag `b13004` (commit `a105b1924`) adding:
-
-1. **QSA v2 Indexer Sidecar (`--qsa-indexer`)** — attach Qwen Sparse Attention to any dense Qwen3.8-27B GGUF quantization at load time without repackaging the base model.
-2. **DFly2 Drafter Sidecar (`--spec-type draft-dfly2`)** — block-parallel speculative drafter sharing the target QSA KV cache and Top-K indices (zero draft KV cache, Hadamard-aware quantized KV support, `splits = 1`).
-3. **QSA + MTP Fix & Adaptive Early Stopping (`0007`–`0008`)** — eliminates `kv_rows` CPU fallback on MTP/multi-token batches and adds backend-agnostic online expected-value draft truncation + EOG guard for both `draft-mtp` and `draft-dfly2`.
-
-```sh
-# QSA v2 + built-in MTP (fastest out-of-the-box)
-llama-server -m Qwen3.8-27B-UD-Q4_K_M.gguf --qsa-indexer qsa-indexer-v2.gguf --spec-type draft-mtp --spec-draft-n-max 3
-
-# QSA v2 + DFly2 drafter sidecar (auto-detects --spec-type draft-dfly2)
-llama-server -m Qwen3.8-27B-UD-Q4_K_M.gguf --qsa-indexer qsa-indexer-v2.gguf -md dfly2-p6c-Q4_K_M.gguf -ngld 99 --spec-draft-n-max 3
-```
-
-Status: **Release complete — all 10 patches (`0001`–`0010`) verified on V100 32 GB (all-7-arch CUDA 12.9 build `sm_70`–`120a` passes) and apply cleanly via `git am` on `b13004`.** Future optional tuning (Turing+ benchmarks, native multi-token `kv_rows`) is tracked in [issue #1](../../issues/1).
-
----
-
-## Overview
-
-- **What QSA does:** in each of the 16 attention layers of Qwen3.8-27B (`3, 7, …, 63`), a lightweight indexer scores the past context in blocks of 4 tokens. Each token attends only to the top 512 blocks (2048 tokens) plus its own block.
-- **The QSA sidecar:** a 200 MiB GGUF holding only the 80 F32 indexer tensors (`adapter.type = qsa_indexer`). At load time it attaches to any dense Qwen3.8-27B GGUF quantization without modifying the base file.
-- **The DFly2 sidecar:** a 5-layer block-parallel speculative drafter (`dfly2-p6c-Q4_K_M.gguf`, 1.20 GiB) that shares the target model's QSA KV cache, Top-K indices, token embeddings, and reduced 48k LM head (`splits = 1`, 0 MiB CPU compute).
-- **Design policy:** strictly universal existing `ggml` operations — **zero GPU-specific CUDA kernels** — so all improvements work across CUDA (Volta through Blackwell), Vulkan, Metal, and CPU.
-
-## Patches
-
-| # | Content |
+| Patch | Summary |
 |---|---|
-| 0001 | `llama : load sidecar GGUF files, add a QSA indexer sidecar (--qsa-indexer)` — generic sidecar GGUF loading (`llama_model_params::sidecar_paths`), the `--qsa-indexer` / `LLAMA_ARG_QSA_INDEXER` option, and load-time validation |
-| 0002 | `model : Qwen Sparse Attention (QSA) for qwen35` — QSA path for `qwen35`, sharing helpers factored out of `qwen4exp`; `qwen4exp` builds the same graph as before |
-| 0003 | `convert, docs, tests : QSA indexer sidecar` — `convert_qsa_indexer_to_gguf.py`, `scripts/qsa-strip-indexer.py`, `docs/qsa-sidecar.md`, `tests/test-qsa-sidecar` |
-| 0004 | `llama-bench : support --qsa-indexer sidecar option` — `--qsa-indexer` / `LLAMA_ARG_QSA_INDEXER` support in `llama-bench` (supports sweeping dense vs QSA in one run) |
-| 0005 | `qsa : use ggml_flash_attn_ext_rows (kv_rows) for single-token decode` — passes selected cells directly to `ggml_flash_attn_ext_rows` on all CUDA generations (including Volta `sm_70`), CPU, and Vulkan; +22.7% faster than dense at 64k on V100 |
-| 0006 | `dfly2 : add DFly2 drafter sidecar architecture and draft-dfly2 speculator` — `convert_dfly2_to_gguf.py`, `LLM_ARCH_DFLY2` (BF16/Q8_0/Q4_K_M), reduced 48k GPU LM head + token embeddings (`splits=1`), Hadamard un-rotation for quantized KV, and `--spec-type draft-dfly2` (auto-detected) |
-| 0007 | `qsa : avoid kv_rows CPU fallback on MTP contexts and multi-token batches` — stops MTP draft contexts from inheriting QSA `auto_fkvr` and probes multi-token `kv_rows` batch support when `kv_unified` is enabled (fixes 3.25× 27k MTP slowdown on Volta / pre-Turing GPUs) |
-| 0008 | `spec : add online cost-model early stopping, EOG guard, and DFly2 top-1 softmax prob` — backend-agnostic online EMA expected-value draft truncation (`LLAMA_SPEC_ADAPTIVE=0` to disable) + EOG stop guard for `draft-mtp` and `draft-dfly2`, plus in-graph DFly2 top-1 softmax confidence when `conf_proj` is absent |
-| 0009 | `dfly2 : move Hadamard rotation to Q/O, hoist F16 KV cast, and reuse host scratch` — rotates small Q/O (`l_blk` rows) instead of 2,048-row K/V under quantized KV (`-ctk/-ctv q8_0`), casts `corr_ctx_k/v` to F16 once outside the slot loop, scalarizes `d2t` cast, and eliminates per-round host vector allocations (27k DFly2 `42.75 → 44.03 t/s`, `-2.95 ms/rnd`) |
-| 0010 | `spec,qsa,dfly2 : GPU backend greedy verify, QSA union gather, 10-slot graph arenas, and DFly2 corr fusion` — auto-enables GPU `ggml_argmax` backend sampling for pure greedy speculative verify (`LLAMA_SPEC_BACKEND_GREEDY=0` to disable), compacts long-context QSA verify (`T=2..8`) to a static Top-K union (`LLAMA_QSA_UNION_VERIFY=0` to disable), buckets `gf_res_prev` into 10 `n_tokens` arenas to stop CUDA/backend graph thrashing, splits & vertically fuses DFly2 `IntraBlockCorrection` projections (`corr_h`/`corr_e`), hoists norms/transpose/softmax, and fixes multi-slot adaptive detection (8k DFly2 `53.47 → 55.63 t/s`, 27k DFly2 `n_max=6` `41.21 → 47.54 t/s`, 27k MTP `52.02 → 54.79 t/s`) |
+| `0001`–`0004` | Sidecar GGUF loader, QSA sparse attention for `qwen35`, converter/docs/tests, `llama-bench` flag |
+| `0005` | Single-token QSA `ggml_flash_attn_ext_rows` (`kv_rows`) path |
+| `0006`–`0007` | DFly2 sidecar drafter (`IntraBlockCorrection`, target KV + QSA Top-K sharing) & MTP `kv_rows` fix |
+| `0008`–`0009` | Online adaptive speculative controller, EOG guard, Hadamard Q/O rotation & F16 KV cast hoisting |
+| `0010` | Universal `ggml` optimizations: GPU greedy `ggml_argmax` verify, static QSA Top-K union gather (`T=2..8`, `3,072`/`3,584` cells), 10-slot `gf_res_prev` bucketed by `n_tokens`, vertical `IntraBlockCorrection` fusion + `ggml_swiglu_split` |
 
-42 files changed, +4237 / −375.
+## Apply & Build
 
-## Build
-
-```sh
-git clone https://github.com/ggml-org/llama.cpp
+```bash
+git clone https://github.com/ggml-org/llama.cpp.git
 cd llama.cpp
-git checkout b13004
-git am /path/to/llama.cpp-qsa-sidecar/patches/*.patch
+git checkout a105b1924
+git -c user.name="qsa-sidecar" -c user.email="noreply@example.com" am /path/to/llama.cpp-qsa-sidecar/patches/*.patch
 
-# CUDA example (requires CUDA 12.8 or later when 120a is included)
-cmake -B build -DGGML_CUDA=ON \
-  -DCMAKE_CUDA_ARCHITECTURES="70-real;75-real;80-real;86-real;89-real;90-real;120a-real"
-cmake --build build -j
+cmake -B build -DGGML_CUDA=ON -DGGML_CUDA_FA_ALL_QUANTS=ON
+cmake --build build --target llama-server llama-cli llama-bench llama-quantize -j
 ```
 
-`git am` on `b13004` (`a105b1924`) was verified to reproduce the exact development tree.
+*(Any `llama.cpp` backend—CUDA, Vulkan, Metal, ROCm, CPU—builds cleanly because no backend-specific kernels are added.)*
 
-## Usage
+## Run
 
-Prebuilt GGUF sidecars (`qsa-indexer-v2.gguf` and `dfly2-p6c` in Q4_K_M / Q8_0 / BF16) are hosted at **[higa2515/Qwen3.8-27B-QSA-DFly2-GGUF](https://huggingface.co/higa2515/Qwen3.8-27B-QSA-DFly2-GGUF)**, and the original Step 3100 BF16 safetensors checkpoint is at **[higa2515/Qwen3.8-27B-QSA-DFly2](https://huggingface.co/higa2515/Qwen3.8-27B-QSA-DFly2)**.
+```bash
+# QSA + DFly2 (zero draft KV, zero draft prefill; --draft-max 6 recommended at >=24k)
+./build/bin/llama-server -m base-exact.gguf   --qsa-indexer qsa-indexer-v2.gguf   --dfly2-sidecar dfly2-p6c-Q4_K_M.gguf   --draft-max 3 -c 40960 -ctk q8_0 -ctv q8_0 -ngl 99 -np 1 -fa 1
 
-```sh
-# Convert QSA indexer from a merged QSA GGUF (byte-exact copy)
-python convert_qsa_indexer_to_gguf.py Qwen3.8-27B-QSA-Q4_K_M.gguf \
-  --outfile qsa-indexer-v2.gguf --indexer-version v2
-
-# Convert QSA indexer from PyTorch weights (.safetensors / .pt; norms folded as 1 + w in F32)
-python convert_qsa_indexer_to_gguf.py qsa_indexers.pt \
-  --outfile qsa-indexer-v2.gguf --indexer-version v2
-
-# Convert DFly2 drafter checkpoint to GGUF (BF16) and quantize to Q4_K_M
-python convert_dfly2_to_gguf.py dfly2-p6c-angelspec-v2/ --outfile dfly2-p6c-BF16.gguf
-./build/bin/llama-quantize dfly2-p6c-BF16.gguf dfly2-p6c-Q4_K_M.gguf Q4_K_M
-
-# Run QSA only
-llama-server -m Qwen3.8-27B-UD-Q4_K_M.gguf --qsa-indexer qsa-indexer-v2.gguf
-# Run QSA + MTP
-llama-server -m Qwen3.8-27B-UD-Q4_K_M.gguf --qsa-indexer qsa-indexer-v2.gguf --spec-type draft-mtp --spec-draft-n-max 3
-# Run QSA + DFly2 drafter sidecar (auto-detects --spec-type draft-dfly2)
-llama-server -m Qwen3.8-27B-UD-Q4_K_M.gguf --qsa-indexer qsa-indexer-v2.gguf -md dfly2-p6c-Q4_K_M.gguf -ngld 99 --spec-draft-n-max 3
+# QSA + Built-in MTP (fastest today, zero extra weights)
+./build/bin/llama-server -m base-exact.gguf   --qsa-indexer qsa-indexer-v2.gguf   --draft-max 3 -c 40960 -ctk q8_0 -ctv q8_0 -ngl 99 -np 1 -fa 1
 ```
 
-The sidecar format, load-time validation, computation details, and limitations are documented in `docs/qsa-sidecar.md` (added by patch `0003`).
+### Runtime Environment Variables (Patch `0010`)
 
-### Main limitations
+| Variable | Default | Purpose |
+|---|---|---|
+| `LLAMA_SPEC_BACKEND_GREEDY` | `1` | GPU `ggml_argmax` on greedy verify & skip 248k CPU logit scan (`0` to disable) |
+| `LLAMA_QSA_UNION_VERIFY` | `1` | Static Top-K union gather for QSA verify `T=2..8` (`0` to fall back to full-context mask) |
+| `LLAMA_QSA_UNION_K` | `3072` / `3584` | Override union cell budget (`3072` for `T<=4`, `3584` for `T=5..8`) |
+| `LLAMA_SPEC_ADAPTIVE_MTP` | `0` | Opt-in online adaptive draft length for built-in MTP |
+| `LLAMA_DFLY2_HEAD_Q4K` | `0` | Opt-in load-time `Q4_K` requantization of the DFly2 LM head (`+~50s` startup) |
 
-- The MTP (NextN) layer attends densely.
-- In requests with image, video or other embedding input, tokens from the first embedding input onward attend densely.
-- `llama-quantize` does not accept QSA indexer sidecars by design (the indexer is always F32 and never quantized).
-- The indexer key cache is always F32: 16 KiB per cell (256 MiB at 16k).
-- Single-token QSA decode uses `ggml_flash_attn_ext_rows` (`kv_rows`, patch `0005`) on all CUDA generations including Volta (+4.5% at 32k, +22.7% at 64k vs dense on V100). Multi-token verify uses the full-context QSA mask; multi-token `kv_rows` and Turing+ benchmarks are tracked in #1.
+## Speculative Drafter Comparison
 
+| Method | Own Draft KV | Target KV Sharing | QSA Top-K Sharing | Draft Prefill | Architecture & Extra Weights | V100 32GB (8k / 27.4k) |
+|---|---|---|---|---|---|---|
+| **DFly2** *(this repo)* | **None (0 MiB)** | **Yes** (5 layers, Hadamard `q8_0`) | **Yes** (`t_qsa_sel`) | **None (0 ms)** | 5L block-parallel + `IntraBlockCorrection` (`1.26 GB` `Q4_K_M`) | 55.63 / 47.54 t/s |
+| **Built-in MTP** (`blk.64`) | 1L dense (`128 MiB` @ 32k / `512 MiB` @ 128k F16; `68` / `272 MiB` `q8_0`) | No* | No | Yes (1L) | 1L sequential AR (`0 MB` extra; built-in) | **62.04 / 54.79 t/s** |
+| **DFlash / DFlash2** | 5L–8L (scales with context) | No* | No | Yes | Block diffusion / parallel + selector (`~0.6–1.2 GB`) | — |
+| **DSpark** | Context-scaled (or `SWA=128` ring) | No* | No | Yes | Semi-AR parallel backbone + Markov/conf heads | — |
+| **EAGLE-3** | 1L (scales with context) | No* | No | Yes (1L) | 1L sequential/tree AR (`~0.85 GB`) | — |
+| **Standalone Draft** (0.8B–4B) | Full (24–36L, multi-GiB @ 128k) | No | No | Yes (full) | Separate AR LLM (`~0.5–2.5 GB`) | — |
 
-## Drafter Architecture Comparison (DFly2 vs Built-in MTP vs Other Drafters)
+\*MTP, DFlash/DFlash2, DSpark, and EAGLE-3 condition on **target hidden states** (DFlash/DFlash2 project target hidden states into draft K/V), whereas DFly2 directly reads the **target's cached K/V tensors** (`[47, 51, 55, 59, 63]`) and QSA sparse Top-K indices without allocating its own KV cache.
 
-Credit: [*DFly2: Turbocharging Long-Context Speculative Decoding*](https://arxiv.org/abs/2611.34776) ([Tencent/AngelSpec](https://github.com/Tencent/AngelSpec)). This patch set verifies the paper's core mechanism — **sharing both the target KV cache and QSA Top-K block indices** — directly inside `llama.cpp`:
+## Benchmarks (V100 32GB, Patch `0010`)
 
-| Feature / Resource | **DFly2 (This Research Release)** | **Built-in MTP (`blk.64`)** | **EAGLE-3 / DFlash (Typical)** | **Standalone Draft Model (0.8B–4B)** |
-|---|---|---|---|---|
-| **Extra Draft KV Cache** | **0 MiB** (shares target QSA KV even at 128k–262k) | Own 1-layer dense KV (~0.25 GiB @ 32k, ~1.0 GiB @ 128k F16; half in `q8_0`) | Own 1–5 layer KV (~0.25–1.25 GiB @ 32k, ~1–5 GiB @ 128k) | Own full 24–36 layer KV (multi-GiB at 128k) |
-| **Target KV Sharing** | **Yes** — paired target QSA layers `[47, 51, 55, 59, 63]` (incl. Hadamard `q8_0` KV) | No (maintains own KV) | No (maintains own KV) | No |
-| **QSA Top-K Index Sharing** | **Yes** — reuses target `t_qsa_sel` directly (zero draft indexer) | No (attends densely over full context) | No | No |
-| **Separate Draft Prefill** | **None (`0 ms`)** — gathers target KV on demand | Yes (1-layer prefill + catch-up) | Yes | Yes (full prompt prefill) |
-| **Extra Weight VRAM** | `1.20 GiB` (`Q4_K_M`, 5L + `IntraBlockCorrection` + shared 48k head) | **0 MiB extra** (built into target GGUF; reads shared 248k head) | ~0.4–1.5 GiB | ~0.5–2.5 GiB |
-| **Draft Rollout** | 5L block-parallel + in-graph `IntraBlockCorrection` (`gamma = 6`, `splits = 1`) | Sequential 1-token autoregressive | Sequential / tree (EAGLE-3) or block-parallel (DFlash) | Sequential autoregressive |
-| **V100 8k Decode (`Q4_K_M`)** | `55.63 t/s` (`n_max=3`, `43.4 ms/rnd`) | **`62.04 t/s`** (`n_max=3`, fastest today) | — | — |
-| **V100 27.4k Decode (`q8_0` KV)** | `47.54 t/s` (`n_max=6`, `tau = 3.05`) | **`54.79 t/s`** (`n_max=3`, `tau = 3.05`, fastest today) | — | — |
-| **Status / Best Use** | **Research verification** (zero-KV, zero-prefill long-context drafter design) | **Production default** (fastest today on Qwen3.8-27B QSA) | Requires per-model training + own KV | Heavy KV & prefill overhead at long context |
+Tested on `base-exact.gguf` + `qsa-indexer-v2.gguf` + `dfly2-p6c-Q4_K_M.gguf` (`-ngl 99 -np 1 -fa 1`, greedy):
 
-### Paper Mechanisms Verified in `llama.cpp`
-- **Target KV-Cache Sharing (`0 MiB` draft KV):** `src/models/dfly2.cpp` directly gathers K/V rows from the target context's paired QSA layers `[47, 51, 55, 59, 63]`, applying orthogonal Hadamard rotation on small Q/O (`l_blk` rows) to stay lossless with quantized `-ctk q8_0 -ctv q8_0` target caches.
-- **QSA Top-K Index Sharing:** Target QSA layers export selected cell indices (`t_qsa_sel`), which DFly2 reuses directly without running its own indexer or scanning the full context.
-- **Zero Draft Prefill & Single-Graph Rollout (`splits = 1`):** No draft prompt prefill is needed; all 5 backbone layers, `IntraBlockCorrection` (with bit-exact load-time `corr_h`/`corr_e` fusion), and 48k reduced-vocab argmax execute inside one GPU graph.
+| Configuration | Short 8k Avg (`math / code / ja`) | Short Speedup | Long 27.4k (`-c 40960`, `q8_0` KV) | Long Speedup | Needle `AURORA-9421` |
+|---|---:|---:|---:|---:|:---:|
+| QSA baseline | 37.83 t/s (`37.85 / 37.79 / 37.85`) | 1.00× | 33.22 t/s | 1.00× | PASS |
+| QSA + DFly2 `n_max=3` | 55.63 t/s (`64.04 / 56.62 / 46.22`) | 1.47× | 44.98 t/s (`tau=2.40`) | 1.35× | PASS |
+| QSA + DFly2 `n_max=6` | 51.12 t/s (`57.33 / 51.75 / 44.29`) | 1.35× | 47.54 t/s (`tau=3.05`) | 1.43× | PASS |
+| **QSA + Built-in MTP `n_max=3`** | **62.04 t/s** (`68.30 / 62.56 / 55.26`) | **1.64×** | **54.79 t/s** (`tau=3.05`) | **1.65×** | PASS |
 
-## Benchmark & Verification Summary
+Single-token QSA vs dense: `34.52` vs `33.04 t/s` (`+4.5%`) at 32k, `33.56` vs `27.36 t/s` (`+22.7%`) at 64k, `9/9 (100%)` needle recall across 32k/64k/120k. Full verification logs live in [`VERIFICATION.md`](VERIFICATION.md).
 
-Full logs and tables are in [VERIFICATION.md](VERIFICATION.md).
+![DFly2 vs MTP benchmarks](assets/dfly2-benchmarks.png)
 
-### Speed Highlights (Tesla V100-PCIE-32GB GPU 0, `Q4_K_M`)
+## Limitations
 
-![Qwen3.8-27B QSA v2 + DFly2 / MTP benchmarks on V100 32GB](assets/dfly2-benchmarks.png)
+- **MTP remains faster on V100:** DFly2's 5-layer draft pass + 48k vocab projection is heavier per round than MTP's single `blk.64` layer, and Step 3100 acceptance length leaves room for further training.
+- **Verify union gather scope:** Patch `0010` applies static Top-K union gather (`3,072`/`3,584` cells) for `T=2..8` verify batches; batches with `T > 8` fall back to the full-context QSA mask.
+- **Scope:** Verified on Qwen3.8-27B QSA (`qwen35`) single-slot (`-np 1`) inference.
 
-| Workload | QSA Baseline | QSA + DFly2 (`Q4_K_M`) | QSA + MTP (`n_max=3`) |
-|---|---:|---:|---:|
-| Short-context (`-c 8192`, math / code / ja avg) | 37.83 t/s | **55.63 t/s** (1.47×; math `64.04 t/s`, `43.4 ms/rnd`) | **62.04 t/s** (1.64×; math `70.04 t/s` @ `n_max=5`) |
-| 27.4k long-context (`-c 40960 -ctk q8_0 -ctv q8_0`) | 33.22 t/s | **47.54 t/s** @ `n_max=6` (1.43×, `tau=3.05`, needle PASS) | **54.79 t/s** (1.65×, prefill 37.87 s, needle PASS) |
-| 64k single-token decode vs dense | **33.56 t/s** (+22.7% vs 27.36 dense) | — | — |
+## Credits & Licenses
 
-### Correctness & Build Checks
-
-| Item | Result |
-|---|---|
-| Stripped base + sidecar vs merged QSA (4 prompts) | **Pass**: logits bit-identical at every position, greedy 64 tokens identical, selected blocks identical |
-| Selection semantics vs PyTorch reference & batch invariance | **Pass**: Jaccard ≥ 0.992 vs reference; V100 1-tok vs verify-batch self-consistency 3056/3056 |
-| Rollback under MTP + QSA | **Pass**: bit-exact on both checkpoint and RS (`n_rs_seq=3`) paths |
-| Load validation & unchanged `qwen4exp` / dense graphs | **Pass** |
-| `test-backend-ops` & `ctest` | **Pass**: 3288/3288 builtin, sparse FA 50/50, mulmat-f32 322/322; 68/71 ctest (3 env skips) |
-| KL / PPL vs dense (16k / 32k) & Recall Grid (32k / 64k / 120k) | **Pass**: 32k KLD 0.0058 / PPL ratio 0.9994; **9/9 (100%)** needle recall up to 120k |
-| Multimodal (`llama-mtmd-cli`) & `llama-bench --qsa-indexer` | **Pass**: bit-identical multimodal output vs dense |
-| All-7-arch CUDA 12.9 build (`sm_70/75/80/86/89/90/120a`) | **Pass**: 0 non-deprecation warnings (153 ELFs verified per arch) |
-
-## Papers, Credits & License
-
-- **License:** [MIT](LICENSE)
-- **Upstream runtime:** [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp) (MIT)
-- **Tencent DFly2 & AngelSpec:** *DFly2: Turbocharging Long-Context Speculative Decoding* ([arXiv:2611.34776](https://arxiv.org/abs/2611.34776), [Tencent/AngelSpec](https://github.com/Tencent/AngelSpec), Apache-2.0) — KV-sharing & index-sharing block-parallel speculative drafter architecture (`IntraBlockCorrection`, gated anchor fusion, online distillation).
-- **Tencent Hunyuan Hy4-Flash:** [Tencent-Hunyuan/Hy4-flash](https://github.com/Tencent-Hunyuan/Hy4-flash) — sparse-attention + DFly2 co-design reference.
-- **Qwen3.5 / Qwen3.8 & QSA reference:** [higa2515/Qwen3.8-27B-QSA-BF16](https://huggingface.co/higa2515/Qwen3.8-27B-QSA-BF16) (`indexer.py`, `modeling_qsa.py`), [higa2515/Qwen3.8-27B-QSA-GGUF](https://huggingface.co/higa2515/Qwen3.8-27B-QSA-GGUF).
-- **Strata:** [Niko1221/Strata](https://github.com/Niko1221/Strata) (MIT) — online expected-value cost-model controller (`hy4_spec`) design inspiration for patch `0008`.
-- **Prebuilt GGUFs, Step 3100 checkpoint & training repo:** [higa2515/Qwen3.8-27B-QSA-DFly2-GGUF](https://huggingface.co/higa2515/Qwen3.8-27B-QSA-DFly2-GGUF), [higa2515/Qwen3.8-27B-QSA-DFly2](https://huggingface.co/higa2515/Qwen3.8-27B-QSA-DFly2) (Apache-2.0), [kuraneko1/qsa-dfly2](https://github.com/kuraneko1/qsa-dfly2).
+- **DFly2:** Hong Liu et al. (Tencent Inc.), *DFly2: Turbocharging Long-Context Speculative Decoding by Sharing the Target's Sparsity* ([arXiv:2611.34776](https://arxiv.org/abs/2611.34776) · [Tencent/AngelSpec](https://github.com/Tencent/AngelSpec), Apache-2.0)
+- **QSA:** Qwen Team, *On the Design of Qwen3.8-Next Architecture: Evaluation, Efficiency, and Training Stability* ([arXiv:2608.30320](https://arxiv.org/abs/2608.30320))
+- **Compared Drafters:** MTP ([DeepSeek-V3 §2.2, arXiv:2412.19437](https://arxiv.org/abs/2412.19437)), DFlash ([arXiv:2602.06036](https://arxiv.org/abs/2602.06036)), DFlash 2 ([Inco AI Blog](https://inco.ai/blog/dflash2/)), DSpark ([arXiv:2607.05147](https://arxiv.org/abs/2607.05147)), EAGLE-3 ([arXiv:2503.01840](https://arxiv.org/abs/2503.01840))
+- **Ecosystem:** [llama.cpp](https://github.com/ggml-org/llama.cpp) (MIT), [Niko1221/Strata](https://github.com/Niko1221/Strata) (MIT), [Tencent-Hunyuan/Hy4-flash](https://github.com/Tencent-Hunyuan/Hy4-flash) (Tencent Hy License 1.0)
+- **License:** Apache-2.0 (`LICENSE`).
