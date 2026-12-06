@@ -135,4 +135,13 @@ Converted from `dfly2-p6c-angelspec-v2` step 3100 (`best_tau = 3.99`) via `conve
 - **27k long-context (`prompt_n=27383`, `-c 40960 -ctk q8_0 -ctv q8_0`, `n_max=3`)**:
   - Before `0007`: prefill `92.09 s` (`297 t/s`), eval `15.99 t/s` (`189.66 ms/rnd`), `CUDA_Host = 234.17 MiB`, `splits = 4 / 2`.
   - After `0007`: prefill **`37.87 s`** (`723.1 t/s`), eval **`52.02 t/s` (1.57×)** (`58.28 ms/rnd`, `tau = 3.05`, `129/183`, needle `AURORA-9421` **PASS**), `CUDA_Host = 60.02 MiB`, `splits = 2`.
-- **Clean `git am`**: all 7 patches (`0001`–`0007`) apply cleanly to upstream `llama.cpp` `b13004` (`a105b1924`).
+## 10. Adaptive cost-model early stopping & DFly2 softmax confidence (`0008`, V100 32 GB GPU 0)
+
+- **Changes (100% backend-agnostic)**:
+  - `src/models/dfly2.cpp`: computes exact top-1 softmax probability (`ggml_soft_max` + `ggml_get_rows`) on GPU when `conf_proj` is absent instead of hardcoding `1.0f`.
+  - `common/speculative.cpp`: online EMA expected-value draft truncation (`common_speculative_cost_controller`, disableable via `LLAMA_SPEC_ADAPTIVE=0`) + EOG stop guard (`llama_vocab_is_eog`) for both `draft-mtp` and `draft-dfly2`.
+- **Results (V100 32 GB GPU 0)**:
+  - `8k DFly2 (Q4_K_M, n_max=3)`: `code 53.30` / `math 60.79` / `ja 44.99` (**+2.76 t/s** on Japanese prose) → avg **`53.03 t/s`** (up from `52.44 t/s`).
+  - `27k DFly2 (Q4_K_M, n_max=3)`: **`42.75 t/s`** (`55.85 ms/rnd`, `112/179` = `62.6%`, needle **PASS**), up from `41.52 t/s` (`58.98 ms/rnd`, `114/228` = `50.0%`).
+  - `8k MTP (n_max=5)`: up to **`70.04 t/s`** on `math` (`tau = 3.46`, `182/238`).
+- **Clean `git am`**: all 8 patches (`0001`–`0008`) apply cleanly to upstream `llama.cpp` `b13004` (`a105b1924`).

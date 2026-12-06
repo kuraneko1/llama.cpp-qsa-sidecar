@@ -1,0 +1,372 @@
+From 3c3ef4baa89821b88131df0b7d8e624e9eba2ff6 Mon Sep 17 00:00:00 2001
+From: kuraneko1 <98832587+kuraneko1@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 09:16:23 +0900
+Subject: [PATCH] spec : add online cost-model early stopping, EOG guard, and
+ DFly2 top-1 softmax prob
+
+---
+ common/speculative.cpp | 180 ++++++++++++++++++++++++++++++++++++++++-
+ src/models/dfly2.cpp   |  18 +++--
+ 2 files changed, 190 insertions(+), 8 deletions(-)
+
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index 1eba275b2..e51368c34 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -12,7 +12,9 @@
+ 
+ #include <algorithm>
+ #include <cassert>
++#include <chrono>
+ #include <cmath>
++#include <cstdlib>
+ #include <cstring>
+ #include <fstream>
+ #include <iomanip>
+@@ -1923,6 +1925,134 @@ public:
+     }
+ };
+ 
++// Online expected-value cost-model controller for speculative draft truncation.
++// Purely timing + confidence based (backend-agnostic across CUDA, Vulkan, Metal, CPU).
++struct common_speculative_cost_controller {
++    static constexpr int kMaxT = 16;
++
++    bool   enabled       = true;
++    bool   per_slot_cost = true; // true for sequential drafters (MTP); false for single-graph drafters (DFly2)
++    double ema_bb_ms     = 0.0;
++    double ema_slot_ms   = 0.0;
++    double ema_ver_ms[kMaxT + 1] = {};
++    bool   has_ver_ms[kMaxT + 1] = {};
++    bool   has_any_ver   = false;
++    double ver_base_ms   = 0.0;
++
++    using clock = std::chrono::steady_clock;
++    bool              awaiting_ver = false;
++    int               pending_T    = 0;
++    clock::time_point t_draft_end;
++
++    explicit common_speculative_cost_controller(bool per_slot) : per_slot_cost(per_slot) {
++        const char * env = std::getenv("LLAMA_SPEC_ADAPTIVE");
++        if (env && std::atoi(env) == 0) {
++            enabled = false;
++        }
++    }
++
++    void reset() {
++        awaiting_ver = false;
++        pending_T    = 0;
++    }
++
++    void on_verify_done(int T_ver) {
++        if (!enabled || !awaiting_ver) {
++            awaiting_ver = false;
++            return;
++        }
++        awaiting_ver = false;
++        if (T_ver != pending_T || T_ver < 1 || T_ver > kMaxT) {
++            return;
++        }
++        const double ms = std::chrono::duration<double, std::milli>(clock::now() - t_draft_end).count();
++        if (ms <= 0.05 || ms > 5000.0) {
++            return;
++        }
++        if (!has_ver_ms[T_ver]) {
++            ema_ver_ms[T_ver] = ms;
++            has_ver_ms[T_ver] = true;
++        } else {
++            ema_ver_ms[T_ver] = 0.8 * ema_ver_ms[T_ver] + 0.2 * ms;
++        }
++        const double implied_base = ms / (1.0 + 0.14 * (double) (T_ver - 1));
++        if (!has_any_ver) {
++            ver_base_ms = implied_base;
++            has_any_ver = true;
++        } else if (T_ver == 1) {
++            ver_base_ms = ema_ver_ms[1];
++        } else if (!has_ver_ms[1]) {
++            ver_base_ms = 0.8 * ver_base_ms + 0.2 * implied_base;
++        }
++    }
++
++    void on_draft_done(double draft_ms, int n_slots_run, int n_draft_kept) {
++        if (!enabled) {
++            return;
++        }
++        if (draft_ms > 0.01 && draft_ms < 2000.0) {
++            if (per_slot_cost && n_slots_run > 0) {
++                const double per_slot = draft_ms / (double) n_slots_run;
++                ema_slot_ms = (ema_slot_ms <= 0.0) ? per_slot : (0.8 * ema_slot_ms + 0.2 * per_slot);
++            } else if (!per_slot_cost) {
++                ema_bb_ms = (ema_bb_ms <= 0.0) ? draft_ms : (0.8 * ema_bb_ms + 0.2 * draft_ms);
++            }
++        }
++        if (n_draft_kept >= 0 && 1 + n_draft_kept <= kMaxT) {
++            pending_T    = 1 + n_draft_kept;
++            t_draft_end  = clock::now();
++            awaiting_ver = true;
++        }
++    }
++
++    double ver_ms(int T) const {
++        if (T < 1) {
++            T = 1;
++        }
++        if (T <= kMaxT && has_ver_ms[T]) {
++            return ema_ver_ms[T];
++        }
++        const double base = has_any_ver ? ver_base_ms : 25.0;
++        return base * (1.0 + 0.14 * (double) (T - 1));
++    }
++
++    // Returns true to stop BEFORE accepting 1-indexed slot `s` (which has already been drafted).
++    bool should_stop(int s, double p_slot, double & surv, double & exp_acc) const {
++        if (!enabled || !has_any_ver) {
++            return false;
++        }
++        if (!std::isfinite(p_slot)) {
++            return true;
++        }
++        p_slot = std::min(1.0, std::max(0.0, p_slot));
++        const double surv_next = surv * p_slot;
++        const double E_cur     = 1.0 + exp_acc;
++        const double E_nxt     = 1.0 + exp_acc + surv_next;
++        // Slot `s` has already been computed (sunk cost in both branches); marginal cost is verify(s+1) - verify(s).
++        const double sunk_draft = ema_bb_ms + (double) s * ema_slot_ms;
++        const double cost_cur   = sunk_draft + ver_ms(s);
++        const double cost_nxt   = sunk_draft + ver_ms(s + 1);
++        if ((cost_nxt / E_nxt) > (cost_cur / E_cur)) {
++            return true;
++        }
++        surv     = surv_next;
++        exp_acc += surv_next;
++        return false;
++    }
++
++    // For sequential drafters (MTP): after keeping slot `s`, check if launching slot `s + 1` is worthwhile.
++    bool should_skip_next(int s, double surv, double exp_acc) const {
++        if (!enabled || !has_any_ver || !per_slot_cost) {
++            return false;
++        }
++        const double E_cur    = 1.0 + exp_acc;
++        const double E_opt    = 1.0 + exp_acc + surv * 0.90;
++        const double cost_cur = ema_bb_ms + (double) s * ema_slot_ms + ver_ms(s + 1);
++        const double cost_nxt = ema_bb_ms + (double) (s + 1) * ema_slot_ms + ver_ms(s + 2);
++        return (cost_nxt / E_opt) > (cost_cur / E_cur);
++    }
++};
++
+ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+     common_params_speculative_draft params; // reuses the draft-model params slot (ctx_tgt/ctx_dft)
+ 
+@@ -1968,6 +2098,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+     int32_t n_batch_tgt = 0;
+     std::vector<int32_t> verify_row0; // [n_seq] device row of the first verify row, see verify_h_rows
+ 
++    common_speculative_cost_controller cost_ctrl { /*per_slot=*/ true };
++
+     common_speculative_impl_draft_mtp(const common_params_speculative & params, uint32_t n_seq)
+         : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_MTP, n_seq, params.draft.n_max)
+         , params(params.draft)
+@@ -2076,6 +2208,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+     }
+ 
+     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
++        cost_ctrl.reset();
+         // reset here rather than per round, or two identical requests differ
+         common_sampler_reset(smpls[seq_id].get());
+ 
+@@ -2106,6 +2239,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+         }
+ 
+         const int32_t n_tokens = batch_in.size();
++        if (n_seq == 1) {
++            cost_ctrl.on_verify_done(n_tokens);
++        }
+ 
+         // remember the first and last batch index for each sequence
+         std::fill(i_batch_beg.begin(), i_batch_beg.end(), -1);
+@@ -2287,6 +2423,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+         }
+ 
+         int i = 0;
++        const auto t_draft_beg = common_speculative_cost_controller::clock::now();
++        int n_slots_run = 0;
++        std::vector<double> surv(n_seq, 1.0);
++        std::vector<double> exp_acc(n_seq, 0.0);
++        const llama_vocab * vocab_dft = llama_model_get_vocab(llama_get_model(ctx_dft));
+ 
+         while (n_drafting > 0) {
+             // each step decodes under a different head, i.e. a different decoder layer, and
+@@ -2310,6 +2451,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+                 SPC_ERR("llama_process[%d] returned %d\n", i, ret);
+                 break;
+             }
++            ++n_slots_run;
+ 
+             // rebuild the batch for the next step: the growing-KV paths re-add only the
+             // new token (the KV already holds the prefix), while chained heads re-add the
+@@ -2337,8 +2479,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+                 // add drafted token for each sequence
+                 const llama_token id = dparams.at(seq_id).result_q ? id_sampled : cur_p->data[0].id;
+ 
+-                // only collect very high-confidence draft tokens
+-                if (cur_p->data[0].p < params.p_min) {
++                // only collect very high-confidence draft tokens (hard p_min + adaptive cost-model early stopping)
++                const float p_top1 = cur_p->data[0].p;
++                if (p_top1 < params.p_min ||
++                        (!dparams.at(seq_id).result_q && i >= params.n_min &&
++                         cost_ctrl.should_stop(i + 1, (double) p_top1, surv[seq_id], exp_acc[seq_id]))) {
+                     drafting[seq_id] = false;
+                     n_drafting--;
+ 
+@@ -2356,7 +2501,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+                     dp.result_q->emplace_back(cur_p->data, cur_p->data + cur_p->size);
+                 }
+ 
+-                if (params.n_max <= (int) result.size()) {
++                if (params.n_max <= (int) result.size() ||
++                        (vocab_dft && llama_vocab_is_eog(vocab_dft, id)) ||
++                        (!dp.result_q && cost_ctrl.should_skip_next((int) result.size(), surv[seq_id], exp_acc[seq_id]))) {
+                     drafting[seq_id] = false;
+                     n_drafting--;
+                     continue;
+@@ -2407,6 +2554,12 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+                 dp.result->clear();
+             }
+         }
++
++        if (n_seq == 1 && dparams[0].drafting) {
++            const double draft_ms = std::chrono::duration<double, std::milli>(
++                    common_speculative_cost_controller::clock::now() - t_draft_beg).count();
++            cost_ctrl.on_draft_done(draft_ms, n_slots_run, (int) dparams[0].result->size());
++        }
+     }
+ 
+     void accept(llama_seq_id seq_id, uint16_t n_accepted, bool /*is_other*/) override {
+@@ -2938,6 +3091,8 @@ struct common_speculative_impl_draft_dfly2 final : public common_speculative_imp
+     std::vector<int32_t> last_batch_end;
+     std::vector<int32_t> last_accepted_row;
+ 
++    common_speculative_cost_controller cost_ctrl { /*per_slot=*/ false };
++
+     common_speculative_impl_draft_dfly2(const common_params_speculative & params_in, uint32_t n_seq)
+         : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_DFLY2, n_seq, params_in.draft.n_max)
+         , params(params_in.draft)
+@@ -3003,6 +3158,7 @@ struct common_speculative_impl_draft_dfly2 final : public common_speculative_imp
+     }
+ 
+     void begin(llama_seq_id seq_id, const llama_tokens & /*prompt*/) override {
++        cost_ctrl.reset();
+         if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
+             return;
+         }
+@@ -3013,6 +3169,9 @@ struct common_speculative_impl_draft_dfly2 final : public common_speculative_imp
+         if (n_tokens <= 0) {
+             return true;
+         }
++        if (n_seq == 1) {
++            cost_ctrl.on_verify_done(n_tokens);
++        }
+ 
+         std::vector<int32_t> beg(n_seq, -1);
+         std::vector<int32_t> end(n_seq, -1);
+@@ -3072,12 +3231,15 @@ struct common_speculative_impl_draft_dfly2 final : public common_speculative_imp
+                 batch.add(0, p, seq_id, /*logits=*/ true);
+             }
+ 
++            const auto t_draft_beg = common_speculative_cost_controller::clock::now();
+             const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+             if (rc != 0) {
+                 LOG_ERR("%s: DFly2 llama_process failed rc=%d (seq_id=%d, pos0=%d)\n",
+                         __func__, rc, (int) seq_id, (int) dp.pos0);
+                 continue;
+             }
++            const double draft_ms = std::chrono::duration<double, std::milli>(
++                    common_speculative_cost_controller::clock::now() - t_draft_beg).count();
+ 
+             const float * packed = llama_get_embeddings_nextn(ctx_dft);
+             if (!packed) {
+@@ -3085,10 +3247,12 @@ struct common_speculative_impl_draft_dfly2 final : public common_speculative_imp
+                 continue;
+             }
+ 
++            const llama_vocab * vocab_tgt = llama_model_get_vocab(llama_get_model(params.ctx_tgt));
+             auto & result = *dp.result;
+             result.clear();
+             result.reserve((size_t) n_draft);
+ 
++            double surv = 1.0, exp_acc = 0.0;
+             for (int32_t s = 0; s < n_draft; ++s) {
+                 const float * r   = packed + (size_t) s * (size_t) n_embd;
+                 const llama_token tok = (llama_token) std::lround(r[0]);
+@@ -3097,12 +3261,22 @@ struct common_speculative_impl_draft_dfly2 final : public common_speculative_imp
+                 if (params.p_min > 0.0f && s >= params.n_min && conf < params.p_min) {
+                     break;
+                 }
++                if (s >= params.n_min && cost_ctrl.should_stop(s + 1, (double) conf, surv, exp_acc)) {
++                    break;
++                }
+                 result.push_back(tok);
++                if (vocab_tgt && llama_vocab_is_eog(vocab_tgt, tok)) {
++                    break;
++                }
+             }
+ 
+             if ((int32_t) result.size() < params.n_min) {
+                 result.clear();
+             }
++
++            if (n_seq == 1) {
++                cost_ctrl.on_draft_done(draft_ms, n_draft, (int) result.size());
++            }
+         }
+     }
+ };
+diff --git a/src/models/dfly2.cpp b/src/models/dfly2.cpp
+index efad2377b..0c69cf5b4 100644
+--- a/src/models/dfly2.cpp
++++ b/src/models/dfly2.cpp
+@@ -605,8 +605,10 @@ struct llama_model_dfly2::graph : public llm_graph_context {
+         ggml_tensor * d2t_f32   = ggml_cast(ctx0, ggml_reshape_2d(ctx0, m.d2t, 1, m.d2t->ne[0]), GGML_TYPE_F32); // F32 [1, n_vocab_dft]
+ 
+         ggml_tensor * prev_idx     = nullptr; // I32 [1] (draft idx if emb_is_dft else target tok id)
+-        ggml_tensor * draft_h_all  = nullptr; // F32 [n_embd, gamma]
+-        ggml_tensor * tok_ids_all  = nullptr; // F32 [1, gamma]
++        ggml_tensor * draft_h_all  = nullptr; // F32 [n_embd, n_draft]
++        ggml_tensor * tok_ids_all  = nullptr; // F32 [1, n_draft]
++        ggml_tensor * top1_p_all   = nullptr; // F32 [1, n_draft] (exact top-1 softmax prob fallback)
++        const bool    has_conf_head = hparams.dfly2_conf_enabled && m.conf_proj_w && m.conf_proj_b;
+ 
+         // Autoregressive slot-by-slot rollout (slots 1..n_draft) in-graph, matching model.py rollout_autoregressive
+         for (int64_t slot = 1; slot <= n_draft; ++slot) {
+@@ -663,18 +665,24 @@ struct llama_model_dfly2::graph : public llm_graph_context {
+             ggml_tensor * tgt_tok_f32 = ggml_get_rows(ctx0, d2t_f32, dft_idx); // F32 [1, 1]
+             prev_idx = emb_is_dft ? dft_idx : ggml_reshape_1d(ctx0, ggml_cast(ctx0, tgt_tok_f32, GGML_TYPE_I32), 1);
+ 
++            if (!has_conf_head) {
++                ggml_tensor * probs_s = ggml_soft_max(ctx0, logits_s); // F32 [n_vocab_dft, 1]
++                ggml_tensor * p_top1  = ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, probs_s, 1, logits_s->ne[0]), dft_idx); // F32 [1, 1]
++                top1_p_all = top1_p_all ? ggml_concat(ctx0, top1_p_all, p_top1, 1) : p_top1;
++            }
++
+             draft_h_all = draft_h_all ? ggml_concat(ctx0, draft_h_all, h_s, 1)         : h_s;
+             tok_ids_all = tok_ids_all ? ggml_concat(ctx0, tok_ids_all, tgt_tok_f32, 1) : tgt_tok_f32;
+         }
+ 
+-        // 4. AcceptRatePredictor (confidence head): L2 norm -> linear -> sigmoid
++        // 4. Confidence: AcceptRatePredictor head if present, else exact top-1 softmax probability
+         ggml_tensor * conf_probs = nullptr; // F32 [1, n_draft]
+-        if (hparams.dfly2_conf_enabled && m.conf_proj_w && m.conf_proj_b) {
++        if (has_conf_head) {
+             ggml_tensor * feat = ggml_l2_norm(ctx0, draft_h_all, hparams.f_norm_rms_eps);
+             ggml_tensor * conf_logits = ggml_add(ctx0, mul_mat_f32(m.conf_proj_w, feat), m.conf_proj_b);
+             conf_probs = ggml_sigmoid(ctx0, conf_logits); // [1, n_draft]
+         } else {
+-            conf_probs = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 1, n_draft), 1.0f);
++            conf_probs = top1_p_all;
+         }
+ 
+         // Pack [target_tok_id, conf_prob, 0, ...] into res->t_h_nextn [n_embd, n_draft]
+-- 
+2.43.0
+

@@ -27,6 +27,7 @@ Status: **QSA indexer + DFly2 drafter sidecars verified on V100 32 GB (all-7-arc
 | 0005 | `qsa : use ggml_flash_attn_ext_rows (kv_rows) for single-token decode` — passes selected cells directly to `ggml_flash_attn_ext_rows` on all CUDA generations (including Volta `sm_70`), CPU, and Vulkan; +22.7% faster than dense at 64k on V100 |
 | 0006 | `dfly2 : add DFly2 drafter sidecar architecture and draft-dfly2 speculator` — `convert_dfly2_to_gguf.py`, `LLM_ARCH_DFLY2` (BF16/Q8_0/Q4_K_M), reduced 48k GPU LM head + token embeddings (`splits=1`), Hadamard un-rotation for quantized KV, and `--spec-type draft-dfly2` (auto-detected) |
 | 0007 | `qsa : avoid kv_rows CPU fallback on MTP contexts and multi-token batches` — stops MTP draft contexts from inheriting QSA `auto_fkvr` and probes multi-token `kv_rows` batch support when `kv_unified` is enabled (fixes 3.25× 27k MTP slowdown on Volta / pre-Turing GPUs) |
+| 0008 | `spec : add online cost-model early stopping, EOG guard, and DFly2 top-1 softmax prob` — backend-agnostic online EMA expected-value draft truncation (`LLAMA_SPEC_ADAPTIVE=0` to disable) + EOG stop guard for `draft-mtp` and `draft-dfly2`, plus in-graph DFly2 top-1 softmax confidence when `conf_proj` is absent |
 
 37 files changed, +3712 / −356.
 
