@@ -1,0 +1,214 @@
+From b1ee8ad521a24e4143fb81d8e1420f9ab9c1738e Mon Sep 17 00:00:00 2001
+From: kuraneko1 <98832587+kuraneko1@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 13:04:15 +0900
+Subject: [PATCH] dfly2 : move Hadamard rotation to Q/O, hoist F16 KV cast, and
+ reuse host scratch
+
+---
+ src/models/dfly2.cpp | 97 +++++++++++++++++++++++++++++---------------
+ 1 file changed, 65 insertions(+), 32 deletions(-)
+
+diff --git a/src/models/dfly2.cpp b/src/models/dfly2.cpp
+index 0c69cf5b4..6c48a11a8 100644
+--- a/src/models/dfly2.cpp
++++ b/src/models/dfly2.cpp
+@@ -168,7 +168,7 @@ public:
+         const int64_t n_embd = hparams.n_embd;
+ 
+         // 1. Anchor token embedding [n_embd, 1] F32 looked up on host (eliminates CPU<->GPU split on tok_embd)
+-        std::vector<float> emb_buf((size_t) n_embd, 0.0f);
++        emb_buf.assign((size_t) n_embd, 0.0f);
+         if (!is_reserve && ctx_other) {
+             const llama_model * model_tgt = llama_get_model(ctx_other);
+             const llama_token tid = anchor_tok_id >= 0 ? anchor_tok_id : 0;
+@@ -177,7 +177,7 @@ public:
+         ggml_backend_tensor_set(anchor_emb_inp, emb_buf.data(), 0, emb_buf.size() * sizeof(float));
+ 
+         // 2. Block positions [pos_anchor, pos_anchor + 1, ..., pos_anchor + gamma]
+-        std::vector<int32_t> pos_data((size_t) l_blk);
++        pos_data.resize((size_t) l_blk);
+         for (int64_t i = 0; i < l_blk; ++i) {
+             pos_data[(size_t) i] = (int32_t) (pos_anchor + i);
+         }
+@@ -227,11 +227,9 @@ public:
+             }
+         };
+ 
+-        std::vector<int32_t> cells_buf((size_t) n_ctx_alloc);
+-        std::vector<float>   ctx_m_f32((size_t) n_ctx_alloc);
+-        std::vector<float>   blk_m_f32((size_t) n_total * (size_t) l_blk);
+-        std::vector<ggml_fp16_t> blk_m_f16;
+-        std::vector<ggml_fp16_t> corr_m_f16;
++        cells_buf.resize((size_t) n_ctx_alloc);
++        ctx_m_f32.resize((size_t) n_ctx_alloc);
++        blk_m_f32.resize((size_t) n_total * (size_t) l_blk);
+         if (use_f16_mask) {
+             blk_m_f16.resize((size_t) n_total * (size_t) l_blk);
+             corr_m_f16.resize((size_t) n_ctx_alloc);
+@@ -351,6 +349,15 @@ public:
+     std::vector<ggml_tensor *> ctx_cells;  // n_layer x I32 [n_ctx_alloc]
+     std::vector<ggml_tensor *> blk_masks;  // n_layer x F16/F32 [n_ctx_alloc + l_blk, l_blk]
+     ggml_tensor * corr_ctx_mask = nullptr; // F16/F32 [n_ctx_alloc, 1]
++
++    // Reusable host scratch buffers (zero heap allocations per draft round)
++    std::vector<float>       emb_buf;
++    std::vector<int32_t>     pos_data;
++    std::vector<int32_t>     cells_buf;
++    std::vector<float>       ctx_m_f32;
++    std::vector<float>       blk_m_f32;
++    std::vector<ggml_fp16_t> blk_m_f16;
++    std::vector<ggml_fp16_t> corr_m_f16;
+ };
+ 
+ } // namespace
+@@ -487,9 +494,11 @@ struct llama_model_dfly2::graph : public llm_graph_context {
+         ggml_tensor * h = ggml_concat(ctx0, anchor, masks, 1); // F32 [n_embd, l_blk]
+         cb(h, "dfly2_inp", -1);
+ 
+-        // Keep gathered context K/V for the correction layer
+-        ggml_tensor * corr_ctx_k = nullptr; // [head_dim, n_ctx_alloc, n_head_kv]
+-        ggml_tensor * corr_ctx_v = nullptr; // [head_dim, n_ctx_alloc, n_head_kv]
++        // Keep gathered context K/V (already F16 when flash_attn is on, in rotated KV basis) for the correction layer
++        ggml_tensor * corr_ctx_k    = nullptr; // [head_dim, n_ctx_alloc, n_head_kv]
++        ggml_tensor * corr_ctx_v    = nullptr; // [head_dim, n_ctx_alloc, n_head_kv]
++        ggml_tensor * corr_k_rot    = nullptr;
++        ggml_tensor * corr_v_rot    = nullptr;
+ 
+         const uint32_t kv_size = kv_tgt->get_size();
+         const bool v_trans     = kv_tgt->is_v_trans();
+@@ -500,6 +509,8 @@ struct llama_model_dfly2::graph : public llm_graph_context {
+         for (int il = 0; il < n_layer; ++il) {
+             const auto & layer = model.layers[il];
+             const int32_t il_tgt = hparams.dfly2_paired_layers[il];
++            ggml_tensor * k_rot = ((size_t) il_tgt < k_rots.size()) ? k_rots[il_tgt] : nullptr;
++            ggml_tensor * v_rot = ((size_t) il_tgt < v_rots.size()) ? v_rots[il_tgt] : nullptr;
+ 
+             ggml_tensor * residual = h;
+             ggml_tensor * hn = build_norm(h, layer.attn_norm, nullptr, LLM_NORM_RMS, il);
+@@ -525,17 +536,27 @@ struct llama_model_dfly2::graph : public llm_graph_context {
+ 
+             q_cur = build_norm(q_cur, layer.attn_q_norm, nullptr, LLM_NORM_RMS, il);
+             q_cur = build_rope_dfly2(q_cur, inp_ptr->pos_blk);
++            // Orthogonal Hadamard rotation on small Q/k_blk/v_blk (l_blk rows) instead of un-rotating 2048-row K/V
++            if (k_rot) {
++                q_cur = llama_mul_mat_hadamard(ctx0, q_cur, k_rot);
++            }
+             q_cur = ggml_permute(ctx0, q_cur, 0, 2, 1, 3); // [head_dim, l_blk, n_head]
+ 
+             ggml_tensor * k_blk = ggml_reshape_3d(ctx0, mul_mat_f32(layer.wk, hn), head_dim, n_head_kv, l_blk);
+             k_blk = build_norm(k_blk, layer.attn_k_norm, nullptr, LLM_NORM_RMS, il);
+             k_blk = build_rope_dfly2(k_blk, inp_ptr->pos_blk);
++            if (k_rot) {
++                k_blk = llama_mul_mat_hadamard(ctx0, k_blk, k_rot);
++            }
+             k_blk = ggml_permute(ctx0, k_blk, 0, 2, 1, 3); // [head_dim, l_blk, n_head_kv]
+ 
+             ggml_tensor * v_blk = ggml_reshape_3d(ctx0, mul_mat_f32(layer.wv, hn), head_dim, n_head_kv, l_blk);
++            if (v_rot) {
++                v_blk = llama_mul_mat_hadamard(ctx0, v_blk, v_rot);
++            }
+             v_blk = ggml_permute(ctx0, v_blk, 0, 2, 1, 3); // [head_dim, l_blk, n_head_kv]
+ 
+-            // Gather target paired-layer K/V rows (automatically dequantizes F16/Q8_0/etc. -> F32)
++            // Gather target paired-layer K/V rows (kept in rotated basis — zero 2048-row Hadamard un-rotation!)
+             ggml_tensor * k_store = kv_tgt->get_k_storage(il_tgt);
+             ggml_tensor * v_store = kv_tgt->get_v_storage(il_tgt);
+             GGML_ASSERT(k_store != nullptr && v_store != nullptr);
+@@ -544,9 +565,6 @@ struct llama_model_dfly2::graph : public llm_graph_context {
+                     k_store->nb[1], seq_stream * k_store->nb[2]);
+             ggml_tensor * k_tgt = ggml_get_rows(ctx0, k_stream, inp_ptr->ctx_cells[il]); // F32 [n_embd_gqa, n_ctx_alloc]
+             k_tgt = ggml_reshape_3d(ctx0, k_tgt, head_dim, n_head_kv, n_ctx_alloc);
+-            if ((size_t) il_tgt < k_rots.size() && k_rots[il_tgt]) {
+-                k_tgt = llama_mul_mat_hadamard(ctx0, k_tgt, k_rots[il_tgt]);
+-            }
+             k_tgt = ggml_permute(ctx0, k_tgt, 0, 2, 1, 3); // [head_dim, n_ctx_alloc, n_head_kv]
+ 
+             ggml_tensor * v_stream = nullptr;
+@@ -560,20 +578,28 @@ struct llama_model_dfly2::graph : public llm_graph_context {
+             }
+             ggml_tensor * v_tgt = ggml_get_rows(ctx0, v_stream, inp_ptr->ctx_cells[il]); // F32 [n_embd_gqa, n_ctx_alloc]
+             v_tgt = ggml_reshape_3d(ctx0, v_tgt, head_dim, n_head_kv, n_ctx_alloc);
+-            if ((size_t) il_tgt < v_rots.size() && v_rots[il_tgt]) {
+-                v_tgt = llama_mul_mat_hadamard(ctx0, v_tgt, v_rots[il_tgt]);
+-            }
+             v_tgt = ggml_permute(ctx0, v_tgt, 0, 2, 1, 3); // [head_dim, n_ctx_alloc, n_head_kv]
+ 
++            // Materialize contiguous K/V once (cast to F16 before concat when FA is on: halves concat traffic & eliminates per-slot casts)
++            ggml_tensor * k_tgt_c = cparams.flash_attn ? ggml_cast(ctx0, k_tgt, GGML_TYPE_F16) : ggml_cont(ctx0, k_tgt);
++            ggml_tensor * v_tgt_c = cparams.flash_attn ? ggml_cast(ctx0, v_tgt, GGML_TYPE_F16) : ggml_cont(ctx0, v_tgt);
++            ggml_tensor * k_blk_c = cparams.flash_attn ? ggml_cast(ctx0, k_blk, GGML_TYPE_F16) : ggml_cont(ctx0, k_blk);
++            ggml_tensor * v_blk_c = cparams.flash_attn ? ggml_cast(ctx0, v_blk, GGML_TYPE_F16) : ggml_cont(ctx0, v_blk);
++
+             if ((uint32_t) il == ci) {
+-                corr_ctx_k = ggml_cont(ctx0, k_tgt);
+-                corr_ctx_v = ggml_cont(ctx0, v_tgt);
++                corr_ctx_k = k_tgt_c;
++                corr_ctx_v = v_tgt_c;
++                corr_k_rot = k_rot;
++                corr_v_rot = v_rot;
+             }
+ 
+-            ggml_tensor * k_all = ggml_concat(ctx0, ggml_cont(ctx0, k_tgt), ggml_cont(ctx0, k_blk), 1); // [head_dim, n_total, n_head_kv]
+-            ggml_tensor * v_all = ggml_concat(ctx0, ggml_cont(ctx0, v_tgt), ggml_cont(ctx0, v_blk), 1);
++            ggml_tensor * k_all = ggml_concat(ctx0, k_tgt_c, k_blk_c, 1); // [head_dim, n_total, n_head_kv]
++            ggml_tensor * v_all = ggml_concat(ctx0, v_tgt_c, v_blk_c, 1);
+ 
+-            ggml_tensor * attn_out = build_gqa_attn(q_cur, k_all, v_all, inp_ptr->blk_masks[il], kq_scale);
++            ggml_tensor * attn_out = build_gqa_attn(q_cur, k_all, v_all, inp_ptr->blk_masks[il], kq_scale); // [head_dim, n_head, l_blk]
++            if (v_rot) {
++                attn_out = llama_mul_mat_hadamard(ctx0, attn_out, v_rot);
++            }
+             attn_out = ggml_reshape_2d(ctx0, ggml_cont(ctx0, attn_out), head_dim * n_head, l_blk);
+             if (gate) {
+                 attn_out = ggml_mul(ctx0, attn_out, ggml_sigmoid(ctx0, gate));
+@@ -602,7 +628,7 @@ struct llama_model_dfly2::graph : public llm_graph_context {
+         ggml_tensor * lm_head_w = params.dfly2_lm_head  ? params.dfly2_lm_head  : model_tgt->output;
+         ggml_tensor * emb_w     = params.dfly2_tok_embd ? params.dfly2_tok_embd : model_tgt->tok_embd;
+         const bool    emb_is_dft = (params.dfly2_tok_embd != nullptr);
+-        ggml_tensor * d2t_f32   = ggml_cast(ctx0, ggml_reshape_2d(ctx0, m.d2t, 1, m.d2t->ne[0]), GGML_TYPE_F32); // F32 [1, n_vocab_dft]
++        ggml_tensor * d2t_i32   = ggml_reshape_2d(ctx0, m.d2t, 1, m.d2t->ne[0]); // I32 [1, n_vocab_dft]
+ 
+         ggml_tensor * prev_idx     = nullptr; // I32 [1] (draft idx if emb_is_dft else target tok id)
+         ggml_tensor * draft_h_all  = nullptr; // F32 [n_embd, n_draft]
+@@ -628,12 +654,18 @@ struct llama_model_dfly2::graph : public llm_graph_context {
+ 
+             // Context cross-attention + block prefix attention
+             ggml_tensor * pos_slot = ggml_view_1d(ctx0, inp_ptr->pos_blk, 1, slot * inp_ptr->pos_blk->nb[0]);
+-            ggml_tensor * q_c = ggml_reshape_3d(ctx0, mul_mat_f32(m.corr_q_proj, z), head_dim, n_head, 1);
+-            q_c = build_norm(q_c, m.corr_q_norm, nullptr, LLM_NORM_RMS, -1);
+-            q_c = build_rope_dfly2(q_c, pos_slot);
+-            q_c = ggml_permute(ctx0, q_c, 0, 2, 1, 3); // [head_dim, 1, n_head]
+-
+-            ggml_tensor * ctx_attn = build_gqa_attn(q_c, corr_ctx_k, corr_ctx_v, inp_ptr->corr_ctx_mask, kq_scale); // [head_dim, n_head, 1]
++            ggml_tensor * q_c_raw = ggml_reshape_3d(ctx0, mul_mat_f32(m.corr_q_proj, z), head_dim, n_head, 1);
++            q_c_raw = build_norm(q_c_raw, m.corr_q_norm, nullptr, LLM_NORM_RMS, -1);
++            q_c_raw = build_rope_dfly2(q_c_raw, pos_slot);
++            ggml_tensor * q_c     = ggml_permute(ctx0, q_c_raw, 0, 2, 1, 3); // [head_dim, 1, n_head]
++            ggml_tensor * q_c_ctx = corr_k_rot
++                ? ggml_permute(ctx0, llama_mul_mat_hadamard(ctx0, q_c_raw, corr_k_rot), 0, 2, 1, 3)
++                : q_c;
++
++            ggml_tensor * ctx_attn = build_gqa_attn(q_c_ctx, corr_ctx_k, corr_ctx_v, inp_ptr->corr_ctx_mask, kq_scale); // [head_dim, n_head, 1]
++            if (corr_v_rot) {
++                ctx_attn = llama_mul_mat_hadamard(ctx0, ctx_attn, corr_v_rot);
++            }
+ 
+             // Prefix slice 0..slot (slot + 1 tokens) in pure F32
+             ggml_tensor * k_pre_s = ggml_cont(ctx0, ggml_view_3d(ctx0, k_pre, head_dim, slot + 1, n_head_kv,
+@@ -661,9 +693,10 @@ struct llama_model_dfly2::graph : public llm_graph_context {
+             ggml_tensor * logits_s = mul_mat_f32(lm_head_w, hn_s); // [n_vocab_dft, 1]
+             ggml_tensor * dft_idx  = ggml_argmax(ctx0, logits_s);  // I32 [1]
+ 
+-            // Look up target token ID from d2t (exact in F32 for all 24-bit vocab IDs)
+-            ggml_tensor * tgt_tok_f32 = ggml_get_rows(ctx0, d2t_f32, dft_idx); // F32 [1, 1]
+-            prev_idx = emb_is_dft ? dft_idx : ggml_reshape_1d(ctx0, ggml_cast(ctx0, tgt_tok_f32, GGML_TYPE_I32), 1);
++            // Look up target token ID from d2t (scalar I32 -> F32 cast instead of casting full 48k table)
++            ggml_tensor * tgt_tok_i32 = ggml_get_rows(ctx0, d2t_i32, dft_idx); // I32 [1, 1]
++            ggml_tensor * tgt_tok_f32 = ggml_cast(ctx0, tgt_tok_i32, GGML_TYPE_F32); // F32 [1, 1]
++            prev_idx = emb_is_dft ? dft_idx : ggml_reshape_1d(ctx0, tgt_tok_i32, 1);
+ 
+             if (!has_conf_head) {
+                 ggml_tensor * probs_s = ggml_soft_max(ctx0, logits_s); // F32 [n_vocab_dft, 1]
+-- 
+2.43.0
+

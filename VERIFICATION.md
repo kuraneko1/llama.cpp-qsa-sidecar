@@ -144,4 +144,15 @@ Converted from `dfly2-p6c-angelspec-v2` step 3100 (`best_tau = 3.99`) via `conve
   - `8k DFly2 (Q4_K_M, n_max=3)`: `code 53.30` / `math 60.79` / `ja 44.99` (**+2.76 t/s** on Japanese prose) → avg **`53.03 t/s`** (up from `52.44 t/s`).
   - `27k DFly2 (Q4_K_M, n_max=3)`: **`42.75 t/s`** (`55.85 ms/rnd`, `112/179` = `62.6%`, needle **PASS**), up from `41.52 t/s` (`58.98 ms/rnd`, `114/228` = `50.0%`).
   - `8k MTP (n_max=5)`: up to **`70.04 t/s`** on `math` (`tau = 3.46`, `182/238`).
-- **Clean `git am`**: all 8 patches (`0001`–`0008`) apply cleanly to upstream `llama.cpp` `b13004` (`a105b1924`).
+## 11. DFly2 graph & Hadamard Q/O rotation optimization (`0009`, V100 32 GB GPU 0)
+
+- **Changes (100% universal ggml ops)**:
+  - Orthogonal Hadamard rotation moved from 2,048-row K/V (`k_tgt`/`v_tgt`) to 1..7-row Q/O (`q_cur`/`k_blk`/`v_blk`/`attn_out` and correction `q_c_ctx`/`ctx_attn`), eliminating ~160 MiB/round of K/V un-rotation traffic under `-ctk q8_0 -ctv q8_0`.
+  - Casts `k_tgt`/`v_tgt` to F16 once before `ggml_concat` (eliminating double `ggml_cont` and 6× repeated 16 MiB F32→F16 casts inside the `IntraBlockCorrection` slot loop).
+  - Scalar `d2t` I32→F32 cast (1 element instead of 48,128) and reusable host scratch buffers in `llm_graph_input_dfly2::set_input()`.
+- **Results (V100 32 GB GPU 0, `dfly2-p6c-Q4_K_M.gguf`, `splits = 1/1`, `CUDA_Host = 0.22 MiB`)**:
+  - `8k DFly2 n_max=3`: `code 54.42` / `math 60.51` / `ja 45.49` → avg **`53.47 t/s`** (up from `53.03 t/s`).
+  - `8k DFly2 n_max=6`: `code 48.25` / `math 57.16` / `ja 42.51` → avg **`49.31 t/s`** (up from `48.59 t/s`).
+  - `27k DFly2 n_max=3` (`-ctk q8_0 -ctv q8_0`): **`44.03 t/s` (1.33×)** (`52.90 ms/rnd`, `-2.95 ms/rnd`, `110/162 = 67.9%`, needle `AURORA-9421` **PASS**), up from `42.75 t/s` (`55.85 ms/rnd`).
+  - `27k DFly2 n_max=6` (`-ctk q8_0 -ctv q8_0`): **`41.21 t/s`** (`59.43 ms/rnd`, `114/191`, `tau = 2.46`, needle **PASS**).
+- **Clean `git am`**: all 9 patches (`0001`–`0009`) apply cleanly to upstream `llama.cpp` `b13004` (`a105b1924`).
