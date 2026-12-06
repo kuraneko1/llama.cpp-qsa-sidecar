@@ -1,21 +1,42 @@
-From 1fa1f991aa13bfa85d497a44c25a4013d0e1ee6d Mon Sep 17 00:00:00 2001
+From 5d76118430c5871533cbdf14f494638aa49506da Mon Sep 17 00:00:00 2001
 From: kuraneko1 <98832587+kuraneko1@users.noreply.github.com>
 Date: Mon, 7 Dec 2026 08:24:07 +0900
 Subject: [PATCH 11/11] mtp/qsa/dfly2: KV-only MTP catch-up, greedy argmax
  draft/verify, is_synced, fused_kv_rows_batch
 
 ---
- common/speculative.cpp | 11 +++++++++-
- src/llama-context.cpp  | 32 ++++++++++++++++-----------
- src/llama-context.h    |  5 +++++
- src/llama-cparams.h    |  3 ++-
- src/models/dfly2.cpp   | 49 ++++++++++++++++++++++++------------------
- src/models/qsa.cpp     | 27 ++++++++++++++++-------
- src/models/qwen35.cpp  | 46 ++++++++++++++++++++++++++++++++++++---
- 7 files changed, 127 insertions(+), 46 deletions(-)
+ common/sampling.cpp             |  8 ++--
+ common/speculative.cpp          | 66 ++++++++++++++++++++-------------
+ src/llama-context.cpp           | 32 ++++++++++------
+ src/llama-context.h             |  5 +++
+ src/llama-cparams.h             |  3 +-
+ src/models/dfly2.cpp            | 49 +++++++++++++-----------
+ src/models/qsa.cpp              | 27 ++++++++++----
+ src/models/qwen35.cpp           | 46 +++++++++++++++++++++--
+ tools/server/server-context.cpp | 56 +++++++++++++++-------------
+ 9 files changed, 192 insertions(+), 100 deletions(-)
 
+diff --git a/common/sampling.cpp b/common/sampling.cpp
+index 4c5c8a149..2f8eda8e2 100644
+--- a/common/sampling.cpp
++++ b/common/sampling.cpp
+@@ -408,9 +408,11 @@ struct common_sampler * common_sampler_init(
+             samplers.push_back(llama_sampler_init_adaptive_p(params.adaptive_target, params.adaptive_decay, params.seed));
+         } else {
+             // Keep distribution sampling when callers request probabilities.
+-            const bool greedy = params.n_probs == 0 && !params.samplers.empty() &&
+-                ((params.samplers.back() == COMMON_SAMPLER_TYPE_TEMPERATURE && params.temp == 0.0f && params.dynatemp_range == 0.0f) ||
+-                 (params.samplers.back() == COMMON_SAMPLER_TYPE_TOP_K && params.top_k == 1));
++            const bool greedy = params.n_probs == 0 && (
++                (params.samplers.empty() && params.temp <= 0.0f && params.dynatemp_range == 0.0f) ||
++                (!params.samplers.empty() &&
++                 ((params.samplers.back() == COMMON_SAMPLER_TYPE_TEMPERATURE && params.temp == 0.0f && params.dynatemp_range == 0.0f) ||
++                  (params.samplers.back() == COMMON_SAMPLER_TYPE_TOP_K && params.top_k == 1))));
+             samplers.push_back(greedy ? llama_sampler_init_greedy() : llama_sampler_init_dist(params.seed));
+         }
+     } else if (params.mirostat == 1) {
 diff --git a/common/speculative.cpp b/common/speculative.cpp
-index 491384250..4525cc712 100644
+index 491384250..877b9942f 100644
 --- a/common/speculative.cpp
 +++ b/common/speculative.cpp
 @@ -2109,6 +2109,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
@@ -51,6 +72,74 @@ index 491384250..4525cc712 100644
                  }
                  backend_chains[seq_id] = chain;
              }
+@@ -2478,37 +2487,42 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+                 const llama_token id_sampled = common_sampler_sample(smpl, ctx_dft, i_last[seq_id], true);
+                 const float * h_row = llama_get_embeddings_nextn_ith(ctx_dft, i_last[seq_id]);
+ 
+-                const auto * cur_p = common_sampler_get_candidates(smpl, true);
+-
+-                for (int k = 0; k < std::min(3, (int) cur_p->size); ++k) {
+-                    SPC_DBG(" - seq_id %d, draft candidate %3d, pos %3d: %6d (%8.3f) '%s'\n",
+-                            seq_id, k, i, cur_p->data[k].id, cur_p->data[k].p,
+-                            common_token_to_piece(ctx_dft, cur_p->data[k].id).c_str());
+-                }
+-
+-                // add drafted token for each sequence
+-                const llama_token id = dparams.at(seq_id).result_q ? id_sampled : cur_p->data[0].id;
++                auto & dp = dparams.at(seq_id);
++                auto & result = *dp.result;
++                llama_token id = id_sampled;
++                if (!use_backend_greedy || dp.result_q) {
++                    const auto * cur_p = common_sampler_get_candidates(smpl, true);
++
++                    for (int k = 0; k < std::min(3, (int) cur_p->size); ++k) {
++                        SPC_DBG(" - seq_id %d, draft candidate %3d, pos %3d: %6d (%8.3f) '%s'\n",
++                                seq_id, k, i, cur_p->data[k].id, cur_p->data[k].p,
++                                common_token_to_piece(ctx_dft, cur_p->data[k].id).c_str());
++                    }
+ 
+-                // only collect very high-confidence draft tokens (hard p_min + adaptive cost-model early stopping)
+-                const float p_top1 = cur_p->data[0].p;
+-                if (p_top1 < params.p_min ||
+-                        (!dparams.at(seq_id).result_q && i >= params.n_min &&
+-                         cost_ctrl.should_stop(i + 1, (double) p_top1, surv[seq_id], exp_acc[seq_id]))) {
+-                    drafting[seq_id] = false;
+-                    n_drafting--;
++                    // add drafted token for each sequence
++                    id = dp.result_q ? id_sampled : cur_p->data[0].id;
+ 
+-                    continue;
+-                }
++                    // only collect very high-confidence draft tokens (hard p_min + adaptive cost-model early stopping)
++                    const float p_top1 = cur_p->data[0].p;
++                    if (p_top1 < params.p_min ||
++                            (!dp.result_q && i >= params.n_min &&
++                             cost_ctrl.should_stop(i + 1, (double) p_top1, surv[seq_id], exp_acc[seq_id]))) {
++                        drafting[seq_id] = false;
++                        n_drafting--;
+ 
+-                common_sampler_accept(smpl, id, true);
++                        continue;
++                    }
+ 
+-                auto & dp = dparams.at(seq_id);
+-                auto & result = *dp.result;
++                    common_sampler_accept(smpl, id, true);
+ 
+-                result.push_back(id);
++                    result.push_back(id);
+ 
+-                if (dp.result_q) {
+-                    dp.result_q->emplace_back(cur_p->data, cur_p->data + cur_p->size);
++                    if (dp.result_q) {
++                        dp.result_q->emplace_back(cur_p->data, cur_p->data + cur_p->size);
++                    }
++                } else {
++                    common_sampler_accept(smpl, id, true);
++                    result.push_back(id);
+                 }
+ 
+                 if (params.n_max <= (int) result.size() ||
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
 index 4c81481d3..71028efa2 100644
 --- a/src/llama-context.cpp
@@ -381,6 +470,80 @@ index fbe8b902e..eee180ccb 100644
      cb(cur, "mtp_shared_head_norm", -1);
  
      ggml_tensor * head_w = layer.nextn.shared_head_head ? layer.nextn.shared_head_head : model.output;
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 7c6764827..86d9ee4ef 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -2051,14 +2051,6 @@ private:
+ 
+         // initialize samplers
+         if (task.need_sampling()) {
+-            try {
+-                slot.smpl.reset(common_sampler_init(model_tgt, task.params.sampling));
+-            } catch (std::exception & e) {
+-                std::string err_msg = std::string("Failed to initialize samplers: ") + e.what();
+-                send_error(task, err_msg, ERROR_TYPE_INVALID_REQUEST);
+-                return false;
+-            }
+-
+             const bool need_pre_sample_logits = task.params.sampling.n_probs > 0 && !task.params.post_sampling_probs;
+ 
+             bool use_backend_sampling = task.params.sampling.backend_sampling;
+@@ -2067,24 +2059,36 @@ private:
+             // eliminates multi-MB per-round logits D2H + 248k CPU scan across all GPU backends (bit-exact).
+             const char * env_bg = std::getenv("LLAMA_SPEC_BACKEND_GREEDY");
+             const bool allow_auto_greedy = (!env_bg || std::atoi(env_bg) != 0);
+-            if (!use_backend_sampling && allow_auto_greedy && spec != nullptr) {
+-                const auto & sp = task.params.sampling;
+-                const bool pure_greedy =
+-                    sp.temp <= 0.0f &&
+-                    sp.dynatemp_range == 0.0f &&
+-                    sp.n_probs == 0 &&
+-                    sp.grammar.empty() &&
+-                    sp.logit_bias.empty() &&
+-                    sp.reasoning_budget_tokens < 0 &&
+-                    sp.mirostat == 0 &&
+-                    sp.penalty_repeat == 1.0f &&
+-                    sp.penalty_freq == 0.0f &&
+-                    sp.penalty_present == 0.0f &&
+-                    sp.dry_multiplier == 0.0f &&
+-                    sp.xtc_probability == 0.0f;
+-                if (pure_greedy) {
+-                    use_backend_sampling = true;
+-                }
++            const auto & sp = task.params.sampling;
++            const bool pure_greedy =
++                sp.temp <= 0.0f &&
++                sp.dynatemp_range == 0.0f &&
++                sp.n_probs == 0 &&
++                sp.grammar.empty() &&
++                sp.logit_bias.empty() &&
++                sp.reasoning_budget_tokens < 0 &&
++                sp.mirostat == 0 &&
++                sp.penalty_repeat == 1.0f &&
++                sp.penalty_freq == 0.0f &&
++                sp.penalty_present == 0.0f &&
++                sp.dry_multiplier == 0.0f &&
++                sp.xtc_probability == 0.0f;
++            if (!use_backend_sampling && allow_auto_greedy && spec != nullptr && pure_greedy) {
++                use_backend_sampling = true;
++            }
++
++            // For pure greedy backend sampling, strip redundant top_k/top_p/min_p filters so GPU runs a single ggml_argmax
++            auto sp_eff = task.params.sampling;
++            if (use_backend_sampling && pure_greedy && !need_pre_sample_logits && task.type != SERVER_TASK_TYPE_TTS) {
++                sp_eff.samplers.clear();
++            }
++
++            try {
++                slot.smpl.reset(common_sampler_init(model_tgt, sp_eff));
++            } catch (std::exception & e) {
++                std::string err_msg = std::string("Failed to initialize samplers: ") + e.what();
++                send_error(task, err_msg, ERROR_TYPE_INVALID_REQUEST);
++                return false;
+             }
+ 
+             // TODO: getting pre sampling logits is not yet supported with backend sampling
 -- 
 2.43.0
 
