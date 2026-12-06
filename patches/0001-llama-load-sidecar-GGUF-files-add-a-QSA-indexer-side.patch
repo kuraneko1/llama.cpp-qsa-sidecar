@@ -1,7 +1,7 @@
 From 3c5506886fab6bd9295fa66a57a15c131a2c56ae Mon Sep 17 00:00:00 2001
 From: kuraneko1 <98832587+kuraneko1@users.noreply.github.com>
 Date: Sat, 5 Dec 2026 17:35:05 +0900
-Subject: [PATCH 1/5] llama : load sidecar GGUF files, add a QSA indexer
+Subject: [PATCH 01/10] llama : load sidecar GGUF files, add a QSA indexer
  sidecar (--qsa-indexer)
 
 A sidecar is an adapter GGUF that adds tensors and a few metadata keys to a

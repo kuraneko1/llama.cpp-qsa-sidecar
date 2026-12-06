@@ -1,0 +1,756 @@
+From 4d6e258a7dfb192f05e892a68e938e6f1d1e715e Mon Sep 17 00:00:00 2001
+From: kuraneko1 <98832587+kuraneko1@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 05:17:46 +0900
+Subject: [PATCH 10/10] spec,qsa,dfly2 : GPU backend greedy verify, QSA union
+ gather, 10-slot graph arenas, and DFly2 corr fusion
+
+---
+ common/sampling.cpp             |  20 +++--
+ common/speculative.cpp          |  45 ++++++++++--
+ src/llama-context.cpp           | 126 ++++++++++++++++++++++++++++----
+ src/llama-context.h             |  12 ++-
+ src/llama-graph.h               |   2 +
+ src/models/dfly2.cpp            | 106 +++++++++++++++++++--------
+ src/models/qsa.cpp              |  86 ++++++++++++++++++++--
+ tools/server/server-context.cpp |  24 ++++++
+ 8 files changed, 351 insertions(+), 70 deletions(-)
+
+diff --git a/common/sampling.cpp b/common/sampling.cpp
+index 078bfd984..4c5c8a149 100644
+--- a/common/sampling.cpp
++++ b/common/sampling.cpp
+@@ -624,10 +624,9 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
+     auto & chain = gsmpl->chain;
+     auto & cur_p = gsmpl->cur_p; // initialized by set_logits
+ 
+-    gsmpl->set_logits(ctx, idx);
+-
+-    // Check if a backend sampler has already sampled a token in which case we
+-    // return that token id directly.
++    // Check if a backend sampler has already sampled a token BEFORE calling set_logits():
++    // when n_probs == 0 (e.g. greedy speculative verify), this avoids allocating and scanning
++    // the full n_vocab (248k) CPU token_data array on every verified token.
+     {
+         id = llama_get_sampled_token_ith(ctx, idx);
+ 
+@@ -637,10 +636,13 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
+             GGML_ASSERT(!gsmpl->grmr    && "using grammar in combination with backend sampling is not supported");
+             GGML_ASSERT(!gsmpl->rbudget && "using reasoning budget in combination with backend sampling is not supported");
+ 
+-            for (size_t i = 0; i < cur_p.size; ++i) {
+-                if (cur_p.data[i].id == id) {
+-                    cur_p.selected = i;
+-                    break;
++            if (gsmpl->params.n_probs > 0 || llama_get_sampled_probs_ith(ctx, idx) != nullptr) {
++                gsmpl->set_logits(ctx, idx);
++                for (size_t i = 0; i < cur_p.size; ++i) {
++                    if (cur_p.data[i].id == id) {
++                        cur_p.selected = i;
++                        break;
++                    }
+                 }
+             }
+ 
+@@ -648,6 +650,8 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
+         }
+     }
+ 
++    gsmpl->set_logits(ctx, idx);
++
+     // apply reasoning budget first
+     llama_sampler_apply(rbudget, &cur_p);
+ 
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index e51368c34..491384250 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -1949,6 +1949,14 @@ struct common_speculative_cost_controller {
+         if (env && std::atoi(env) == 0) {
+             enabled = false;
+         }
++        // MTP has high acceptance (tau ~ 3.0+) where truncating slots hurts long-context throughput;
++        // opt-in via LLAMA_SPEC_ADAPTIVE_MTP=1 while DFly2 remains adaptive by default.
++        if (per_slot_cost) {
++            const char * env_mtp = std::getenv("LLAMA_SPEC_ADAPTIVE_MTP");
++            if (!env_mtp || std::atoi(env_mtp) == 0) {
++                enabled = false;
++            }
++        }
+     }
+ 
+     void reset() {
+@@ -2028,10 +2036,12 @@ struct common_speculative_cost_controller {
+         const double surv_next = surv * p_slot;
+         const double E_cur     = 1.0 + exp_acc;
+         const double E_nxt     = 1.0 + exp_acc + surv_next;
+-        // Slot `s` has already been computed (sunk cost in both branches); marginal cost is verify(s+1) - verify(s).
++        // Slot `s` has already been computed (sunk cost in both branches).
++        // Use smooth monotonic linear verify cost for single-graph drafters (immune to cold CUDA-graph outliers).
+         const double sunk_draft = ema_bb_ms + (double) s * ema_slot_ms;
+-        const double cost_cur   = sunk_draft + ver_ms(s);
+-        const double cost_nxt   = sunk_draft + ver_ms(s + 1);
++        const double base       = has_any_ver ? ver_base_ms : 25.0;
++        const double cost_cur   = per_slot_cost ? (sunk_draft + ver_ms(s))     : (sunk_draft + base * (1.0 + 0.14 * (double) (s - 1)));
++        const double cost_nxt   = per_slot_cost ? (sunk_draft + ver_ms(s + 1)) : (sunk_draft + base * (1.0 + 0.14 * (double) s));
+         if ((cost_nxt / E_nxt) > (cost_cur / E_cur)) {
+             return true;
+         }
+@@ -3169,8 +3179,23 @@ struct common_speculative_impl_draft_dfly2 final : public common_speculative_imp
+         if (n_tokens <= 0) {
+             return true;
+         }
+-        if (n_seq == 1) {
+-            cost_ctrl.on_verify_done(n_tokens);
++        {
++            llama_seq_id first_seq = -1;
++            bool single_seq = true;
++            for (int32_t i = 0; i < n_tokens; ++i) {
++                const llama_seq_id sid = batch_in.tokens[i].seq_id;
++                if (first_seq < 0) {
++                    first_seq = sid;
++                } else if (sid != first_seq) {
++                    single_seq = false;
++                    break;
++                }
++            }
++            if (single_seq && first_seq >= 0) {
++                cost_ctrl.on_verify_done(n_tokens);
++            } else {
++                cost_ctrl.reset();
++            }
+         }
+ 
+         std::vector<int32_t> beg(n_seq, -1);
+@@ -3210,6 +3235,14 @@ struct common_speculative_impl_draft_dfly2 final : public common_speculative_imp
+     void draft(common_speculative_draft_params_vec & dparams) override {
+         auto * ctx_dft = this->params.ctx_dft;
+ 
++        int n_active = 0;
++        for (llama_seq_id s = 0; s < (llama_seq_id) n_seq; ++s) {
++            if (dparams[s].drafting) {
++                n_active++;
++            }
++        }
++        const bool single_active = (n_active == 1);
++
+         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+             auto & dp = dparams[seq_id];
+             if (!dp.drafting) {
+@@ -3274,7 +3307,7 @@ struct common_speculative_impl_draft_dfly2 final : public common_speculative_imp
+                 result.clear();
+             }
+ 
+-            if (n_seq == 1) {
++            if (single_active) {
+                 cost_ctrl.on_draft_done(draft_ms, n_draft, (int) result.size());
+             }
+         }
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index f334a42ce..4c81481d3 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -1543,15 +1543,36 @@ void llama_context::dfly2_init_lm_head() {
+     std::vector<int32_t> d2t_host((size_t) n_vocab_dft);
+     ggml_backend_tensor_get(m_dft.d2t, d2t_host.data(), 0, (size_t) n_vocab_dft * sizeof(int32_t));
+ 
++    // Optionally requantize Q6_K/F16/BF16 draft LM head to Q4_K once at load (opt-in via LLAMA_DFLY2_HEAD_Q4K=1).
++    const char * env_q4k = std::getenv("LLAMA_DFLY2_HEAD_Q4K");
++    const bool use_q4k_head = (env_q4k && std::atoi(env_q4k) != 0)
++        && (out_type == GGML_TYPE_Q6_K || out_type == GGML_TYPE_F16 || out_type == GGML_TYPE_BF16)
++        && (n_embd % ggml_blck_size(GGML_TYPE_Q4_K) == 0)
++        && (ggml_get_type_traits(out_type)->to_float != nullptr);
++    const ggml_type head_type = use_q4k_head ? GGML_TYPE_Q4_K : out_type;
++    const size_t head_row_bytes = ggml_row_size(head_type, n_embd);
++
+     // Read target output rows once at initialization and gather the draft vocab subset
+-    std::vector<uint8_t> dft_out_bytes((size_t) n_vocab_dft * out_row_bytes);
++    std::vector<uint8_t> dft_out_bytes((size_t) n_vocab_dft * head_row_bytes);
+     {
+         std::vector<uint8_t> tgt_bytes((size_t) n_vocab_tgt * out_row_bytes);
+         ggml_backend_tensor_get(tgt_out, tgt_bytes.data(), 0, tgt_bytes.size());
+-        for (int64_t i = 0; i < n_vocab_dft; ++i) {
+-            const int32_t tid = d2t_host[(size_t) i];
+-            GGML_ASSERT(tid >= 0 && tid < n_vocab_tgt);
+-            std::memcpy(dft_out_bytes.data() + (size_t) i * out_row_bytes, tgt_bytes.data() + (size_t) tid * out_row_bytes, out_row_bytes);
++        if (use_q4k_head) {
++            const auto to_float = ggml_get_type_traits(out_type)->to_float;
++            std::vector<float> row_f32((size_t) n_embd);
++            for (int64_t i = 0; i < n_vocab_dft; ++i) {
++                const int32_t tid = d2t_host[(size_t) i];
++                GGML_ASSERT(tid >= 0 && tid < n_vocab_tgt);
++                to_float(tgt_bytes.data() + (size_t) tid * out_row_bytes, row_f32.data(), n_embd);
++                ggml_quantize_chunk(GGML_TYPE_Q4_K, row_f32.data(),
++                        dft_out_bytes.data() + (size_t) i * head_row_bytes, 0, 1, n_embd, nullptr);
++            }
++        } else {
++            for (int64_t i = 0; i < n_vocab_dft; ++i) {
++                const int32_t tid = d2t_host[(size_t) i];
++                GGML_ASSERT(tid >= 0 && tid < n_vocab_tgt);
++                std::memcpy(dft_out_bytes.data() + (size_t) i * out_row_bytes, tgt_bytes.data() + (size_t) tid * out_row_bytes, out_row_bytes);
++            }
+         }
+     }
+ 
+@@ -1566,16 +1587,74 @@ void llama_context::dfly2_init_lm_head() {
+         }
+     }
+ 
++    // Bit-exact split + vertical fusion of IntraBlockCorrection [2*n_embd, n_out] projections:
++    //   corr_h = [W_gate_h; W_up_h; W_q_h; W_bgate_h] (run ONCE as batched GEMM outside the slot loop)
++    //   corr_e = [W_gate_e; W_up_e; W_q_e; W_bgate_e] (run as 1 half-width fused GEMV per slot)
++    const ggml_tensor * corr_ws[4] = {
++        m_dft.corr_swiglu_gate,
++        m_dft.corr_swiglu_up,
++        m_dft.corr_q_proj,
++        m_dft.corr_block_gate,
++    };
++    bool can_fuse_corr = true;
++    ggml_type corr_type = GGML_TYPE_COUNT;
++    int64_t corr_n_out_tot = 0;
++    for (int k = 0; k < 4; ++k) {
++        if (!corr_ws[k] || corr_ws[k]->ne[0] != 2 * n_embd) {
++            can_fuse_corr = false;
++            break;
++        }
++        if (k == 0) {
++            corr_type = corr_ws[k]->type;
++            if (n_embd % ggml_blck_size(corr_type) != 0) {
++                can_fuse_corr = false;
++                break;
++            }
++        } else if (corr_ws[k]->type != corr_type) {
++            can_fuse_corr = false;
++            break;
++        }
++        corr_n_out_tot += corr_ws[k]->ne[1];
++    }
++
++    std::vector<uint8_t> corr_h_bytes;
++    std::vector<uint8_t> corr_e_bytes;
++    if (can_fuse_corr) {
++        const size_t full_row_b = ggml_row_size(corr_type, 2 * n_embd);
++        const size_t half_row_b = ggml_row_size(corr_type, n_embd);
++        GGML_ASSERT(full_row_b == 2 * half_row_b);
++        corr_h_bytes.resize((size_t) corr_n_out_tot * half_row_b);
++        corr_e_bytes.resize((size_t) corr_n_out_tot * half_row_b);
++        size_t row_off = 0;
++        for (int k = 0; k < 4; ++k) {
++            const int64_t nrows = corr_ws[k]->ne[1];
++            std::vector<uint8_t> raw((size_t) nrows * full_row_b);
++            ggml_backend_tensor_get(const_cast<ggml_tensor *>(corr_ws[k]), raw.data(), 0, raw.size());
++            for (int64_t r = 0; r < nrows; ++r) {
++                const uint8_t * src = raw.data() + (size_t) r * full_row_b;
++                std::memcpy(corr_h_bytes.data() + (row_off + (size_t) r) * half_row_b, src,              half_row_b);
++                std::memcpy(corr_e_bytes.data() + (row_off + (size_t) r) * half_row_b, src + half_row_b, half_row_b);
++            }
++            row_off += (size_t) nrows;
++        }
++    }
++
+     ggml_init_params p = {
+-        /*.mem_size   =*/ ggml_tensor_overhead() * 8,
++        /*.mem_size   =*/ ggml_tensor_overhead() * 12,
+         /*.mem_buffer =*/ nullptr,
+         /*.no_alloc   =*/ true,
+     };
+     ctx_dfly2_lm_head.reset(ggml_init(p));
+-    dfly2_lm_head  = ggml_new_tensor_2d(ctx_dfly2_lm_head.get(), out_type, n_embd, n_vocab_dft);
+-    dfly2_tok_embd = ggml_new_tensor_2d(ctx_dfly2_lm_head.get(), emb_type, n_embd, n_vocab_dft);
++    dfly2_lm_head  = ggml_new_tensor_2d(ctx_dfly2_lm_head.get(), head_type, n_embd, n_vocab_dft);
++    dfly2_tok_embd = ggml_new_tensor_2d(ctx_dfly2_lm_head.get(), emb_type,  n_embd, n_vocab_dft);
+     ggml_set_name(dfly2_lm_head,  "dfly2.lm_head");
+     ggml_set_name(dfly2_tok_embd, "dfly2.tok_embd");
++    if (can_fuse_corr) {
++        dfly2_corr_h = ggml_new_tensor_2d(ctx_dfly2_lm_head.get(), corr_type, n_embd, corr_n_out_tot);
++        dfly2_corr_e = ggml_new_tensor_2d(ctx_dfly2_lm_head.get(), corr_type, n_embd, corr_n_out_tot);
++        ggml_set_name(dfly2_corr_h, "dfly2.corr_h");
++        ggml_set_name(dfly2_corr_e, "dfly2.corr_e");
++    }
+ 
+     ggml_backend_buffer_type_t buft = m_dft.d2t->buffer
+         ? ggml_backend_buffer_get_type(m_dft.d2t->buffer)
+@@ -1586,11 +1665,17 @@ void llama_context::dfly2_init_lm_head() {
+     }
+     ggml_backend_tensor_set(dfly2_lm_head,  dft_out_bytes.data(), 0, dft_out_bytes.size());
+     ggml_backend_tensor_set(dfly2_tok_embd, dft_emb_bytes.data(), 0, dft_emb_bytes.size());
++    if (can_fuse_corr) {
++        ggml_backend_tensor_set(dfly2_corr_h, corr_h_bytes.data(), 0, corr_h_bytes.size());
++        ggml_backend_tensor_set(dfly2_corr_e, corr_e_bytes.data(), 0, corr_e_bytes.size());
++    }
+ 
+-    LLAMA_LOG_INFO("%s: built DFly2 reduced LM head [%lld, %lld] (%s, %.2f MiB) + tok_embd (%s, %.2f MiB) on %s\n",
++    LLAMA_LOG_INFO("%s: built DFly2 reduced LM head [%lld, %lld] (%s, %.2f MiB) + tok_embd (%s, %.2f MiB) + corr_h/e (%s, %.2f MiB) on %s\n",
+             __func__, (long long) n_embd, (long long) n_vocab_dft,
+-            ggml_type_name(out_type), (double) dft_out_bytes.size() / (1024.0 * 1024.0),
+-            ggml_type_name(emb_type), (double) dft_emb_bytes.size() / (1024.0 * 1024.0),
++            ggml_type_name(head_type), (double) dft_out_bytes.size() / (1024.0 * 1024.0),
++            ggml_type_name(emb_type),  (double) dft_emb_bytes.size() / (1024.0 * 1024.0),
++            can_fuse_corr ? ggml_type_name(corr_type) : "none",
++            can_fuse_corr ? (double) (corr_h_bytes.size() + corr_e_bytes.size()) / (1024.0 * 1024.0) : 0.0,
+             ggml_backend_buft_name(buft));
+ }
+ 
+@@ -1956,14 +2041,15 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+         return nullptr;
+     }
+ 
+-    auto * res = get_gf_res_prev();
++    auto * res = get_gf_res_prev(ubatch.n_tokens);
+     auto * gf  = res->get_gf();
+ 
+     // the new graph parameters
+     // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
+     const auto gparams = graph_params(res, ubatch, mctx, gtype);
+ 
+-    if (!graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams)) {
++    const bool can_reuse = !graph_reuse_disable && gf != nullptr && res->can_reuse(gparams);
++    if (can_reuse && gf_res_prev_active == res) {
+         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
+ 
+         n_reused++;
+@@ -3134,8 +3220,14 @@ llm_graph_result * llama_context::get_gf_res_reserve() const {
+     return static_cast<llm_graph_result *>(gf_res_reserve.get());
+ }
+ 
+-llm_graph_result * llama_context::get_gf_res_prev() {
+-    return gf_res_prev[n_outputs > 0].get();
++llm_graph_result * llama_context::get_gf_res_prev(uint32_t n_tokens) {
++    if (n_outputs == 0) {
++        return gf_res_prev[0].get();
++    }
++    if (n_tokens >= 1 && n_tokens <= 8) {
++        return gf_res_prev[n_tokens].get();
++    }
++    return gf_res_prev[9].get();
+ }
+ 
+ // pack sampler outputs into as few sequences as possible before using sequences without samplers
+@@ -3290,6 +3382,8 @@ llm_graph_params llama_context::graph_params(
+         /*.h_nextn_src   =*/ supports_state_row() ? cparams.ctx_state_src->get_h_nextn_dev() : nullptr,
+         /*.dfly2_lm_head     =*/ dfly2_lm_head,
+         /*.dfly2_tok_embd    =*/ dfly2_tok_embd,
++        /*.dfly2_corr_h      =*/ dfly2_corr_h,
++        /*.dfly2_corr_e      =*/ dfly2_corr_e,
+         /*.dfly2_seq_id      =*/ dfly2_seq_id,
+         /*.dfly2_pos_anchor  =*/ dfly2_pos_anchor,
+         /*.dfly2_anchor_tok  =*/ dfly2_anchor_tok,
+@@ -4527,7 +4621,7 @@ void llama_context::opt_epoch_iter(
+                 break;
+             }
+ 
+-            auto * res = get_gf_res_prev();
++            auto * res = get_gf_res_prev(ubatch.n_tokens);
+ 
+             const auto gparams = graph_params(res, ubatch, mctx.get(), ctx_type_to_graph_type(cparams.ctx_type));
+ 
+diff --git a/src/llama-context.h b/src/llama-context.h
+index f2440d027..ce73c8d98 100644
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -296,7 +296,7 @@ public:
+     bool set_sampler(llama_seq_id seq_id, llama_sampler * sampler);
+ 
+ private:
+-    llm_graph_result * get_gf_res_prev();
++    llm_graph_result * get_gf_res_prev(uint32_t n_tokens = 0);
+ 
+     llm_graph_params graph_params(
+                         llm_graph_result * res,
+@@ -463,8 +463,10 @@ private:
+     std::vector<ggml_backend_buffer_type_t> backend_buft;
+     std::vector<size_t>                     backend_buf_exp_size; // expected buffer sizes
+ 
+-    // Separate arenas give batches with and without outputs distinct CUDA graph cache keys.
+-    std::array<llm_graph_result_ptr, 2> gf_res_prev;
++    // Separate arenas give batches with/without outputs and distinct speculative verify
++    // token counts (1..8) independent backend graph cache keys without thrashing.
++    static constexpr size_t GF_RES_PREV_SLOTS = 10;
++    std::array<llm_graph_result_ptr, GF_RES_PREV_SLOTS> gf_res_prev;
+     llm_graph_result_ptr gf_res_reserve;
+ 
+     llm_graph_result * gf_res_prev_active = nullptr;
+@@ -505,11 +507,13 @@ private:
+     std::vector<int32_t>              qsa_sel_n_rows;
+     std::vector<int32_t>              qsa_sel_row_offset;
+ 
+-    // DFly2 reduced LM head & token embeddings [n_embd, n_vocab_dft] gathered once from ctx_other via model.d2t
++    // DFly2 reduced LM head, token embeddings, and bit-exact split+fused IntraBlockCorrection weights
+     ggml_context_ptr        ctx_dfly2_lm_head;
+     ggml_backend_buffer_ptr buf_dfly2_lm_head;
+     ggml_tensor *           dfly2_lm_head  = nullptr;
+     ggml_tensor *           dfly2_tok_embd = nullptr;
++    ggml_tensor *           dfly2_corr_h   = nullptr;
++    ggml_tensor *           dfly2_corr_e   = nullptr;
+ 
+     llama_seq_id dfly2_seq_id      = 0;
+     llama_pos    dfly2_pos_anchor  = 0;
+diff --git a/src/llama-graph.h b/src/llama-graph.h
+index 0398ed08d..aba7045d8 100644
+--- a/src/llama-graph.h
++++ b/src/llama-graph.h
+@@ -900,6 +900,8 @@ struct llm_graph_params {
+     // DFly2 drafter sidecar per-step inputs
+     ggml_tensor * dfly2_lm_head     = nullptr; // [n_embd, n_vocab_dft] reduced target output head
+     ggml_tensor * dfly2_tok_embd    = nullptr; // [n_embd, n_vocab_dft] reduced target token embeddings on GPU
++    ggml_tensor * dfly2_corr_h      = nullptr; // [n_embd, n_corr_tot] fused h-half of corr_{gate,up,q,bgate}
++    ggml_tensor * dfly2_corr_e      = nullptr; // [n_embd, n_corr_tot] fused e-half of corr_{gate,up,q,bgate}
+     llama_seq_id  dfly2_seq_id      = 0;
+     llama_pos     dfly2_pos_anchor  = 0;
+     llama_token   dfly2_anchor_tok  = 0;
+diff --git a/src/models/dfly2.cpp b/src/models/dfly2.cpp
+index 6c48a11a8..dac9994c7 100644
+--- a/src/models/dfly2.cpp
++++ b/src/models/dfly2.cpp
+@@ -607,11 +607,11 @@ struct llama_model_dfly2::graph : public llm_graph_context {
+ 
+             h = ggml_add(ctx0, residual, mul_mat_f32(layer.wo, attn_out));
+ 
+-            // SwiGLU FFN
++            // SwiGLU FFN (fused swiglu_split)
+             ggml_tensor * fn = build_norm(h, layer.ffn_norm, nullptr, LLM_NORM_RMS, il);
+-            ggml_tensor * fg = ggml_silu(ctx0, mul_mat_f32(layer.ffn_gate, fn));
++            ggml_tensor * fg = mul_mat_f32(layer.ffn_gate, fn);
+             ggml_tensor * fu = mul_mat_f32(layer.ffn_up, fn);
+-            ggml_tensor * fd = mul_mat_f32(layer.ffn_down, ggml_mul(ctx0, fg, fu));
++            ggml_tensor * fd = mul_mat_f32(layer.ffn_down, ggml_swiglu_split(ctx0, fg, fu));
+             h = ggml_add(ctx0, h, fd);
+             cb(h, "dfly2_l_out", il);
+         }
+@@ -624,6 +624,13 @@ struct llama_model_dfly2::graph : public llm_graph_context {
+ 
+         ggml_tensor * v_pre = ggml_reshape_3d(ctx0, mul_mat_f32(m.corr_v_blk_proj, h), head_dim, n_head_kv, l_blk);
+         v_pre = ggml_cont(ctx0, ggml_permute(ctx0, v_pre, 0, 2, 1, 3)); // [head_dim, l_blk, n_head_kv]
++        // Pre-transpose v_pre once outside the slot loop so per-slot F32 pre_attn needs zero cont/transpose.
++        ggml_tensor * v_pre_t = ggml_cont(ctx0, ggml_transpose(ctx0, v_pre)); // [l_blk, head_dim, n_head_kv]
++
++        // Hoist corr_norm_h across all draft slots [1..n_draft] and anchor corr_norm_e out of the loop.
++        ggml_tensor * h_draft_view  = ggml_view_2d(ctx0, h, n_embd, n_draft, h->nb[1], h->nb[1]);
++        ggml_tensor * h_norm_all    = build_norm(h_draft_view, m.corr_norm_h, nullptr, LLM_NORM_RMS, -1); // [n_embd, n_draft]
++        ggml_tensor * anchor_norm_e = build_norm(anchor_emb,   m.corr_norm_e, nullptr, LLM_NORM_RMS, -1); // [n_embd, 1]
+ 
+         ggml_tensor * lm_head_w = params.dfly2_lm_head  ? params.dfly2_lm_head  : model_tgt->output;
+         ggml_tensor * emb_w     = params.dfly2_tok_embd ? params.dfly2_tok_embd : model_tgt->tok_embd;
+@@ -633,28 +640,58 @@ struct llama_model_dfly2::graph : public llm_graph_context {
+         ggml_tensor * prev_idx     = nullptr; // I32 [1] (draft idx if emb_is_dft else target tok id)
+         ggml_tensor * draft_h_all  = nullptr; // F32 [n_embd, n_draft]
+         ggml_tensor * tok_ids_all  = nullptr; // F32 [1, n_draft]
+-        ggml_tensor * top1_p_all   = nullptr; // F32 [1, n_draft] (exact top-1 softmax prob fallback)
++        ggml_tensor * logits_all   = nullptr; // F32 [n_vocab_dft, n_draft] (batched softmax after loop)
++        std::vector<ggml_tensor *> dft_idx_vec;
+         const bool    has_conf_head = hparams.dfly2_conf_enabled && m.conf_proj_w && m.conf_proj_b;
+ 
++        // Precompute h-half of all 4 IntraBlockCorrection projections in ONE batched GEMM outside the slot loop
++        const bool use_fused_corr = (params.dfly2_corr_h != nullptr && params.dfly2_corr_e != nullptr);
++        ggml_tensor * corr_h_all  = use_fused_corr ? mul_mat_f32(params.dfly2_corr_h, h_norm_all) : nullptr; // [n_corr_tot, n_draft]
++        const int64_t n_corr_gate = m.corr_swiglu_gate->ne[1];
++        const int64_t n_corr_up   = m.corr_swiglu_up->ne[1];
++        const int64_t n_corr_q    = m.corr_q_proj->ne[1];
++        const int64_t n_corr_bg   = m.corr_block_gate->ne[1];
++        const int64_t n_corr_tot  = n_corr_gate + n_corr_up + n_corr_q + n_corr_bg;
++
+         // Autoregressive slot-by-slot rollout (slots 1..n_draft) in-graph, matching model.py rollout_autoregressive
+         for (int64_t slot = 1; slot <= n_draft; ++slot) {
+-            ggml_tensor * h_k = ggml_cont(ctx0, ggml_view_2d(ctx0, h, n_embd, 1, h->nb[1], slot * h->nb[1]));
+-            ggml_tensor * prev_emb = (slot == 1)
+-                ? anchor_emb
+-                : ggml_get_rows(ctx0, emb_w, prev_idx);
+-
+-            ggml_tensor * z = ggml_concat(ctx0,
+-                    build_norm(h_k,      m.corr_norm_h, nullptr, LLM_NORM_RMS, -1),
+-                    build_norm(prev_emb, m.corr_norm_e, nullptr, LLM_NORM_RMS, -1), 0); // [2*n_embd, 1]
++            // ne[1] == 1 slice of [n_embd, l_blk] is already contiguous (no ggml_cont needed)
++            ggml_tensor * h_k    = ggml_view_2d(ctx0, h, n_embd, 1, h->nb[1], slot * h->nb[1]);
++            ggml_tensor * prev_n = (slot == 1)
++                ? anchor_norm_e
++                : build_norm(ggml_get_rows(ctx0, emb_w, prev_idx), m.corr_norm_e, nullptr, LLM_NORM_RMS, -1);
++
++            ggml_tensor * sg_lin   = nullptr;
++            ggml_tensor * su_lin   = nullptr;
++            ggml_tensor * q_c_lin  = nullptr;
++            ggml_tensor * gate_lin = nullptr;
++
++            if (use_fused_corr) {
++                ggml_tensor * corr_h_s = ggml_view_2d(ctx0, corr_h_all, n_corr_tot, 1,
++                        corr_h_all->nb[1], (slot - 1) * corr_h_all->nb[1]);
++                ggml_tensor * corr_e_s = mul_mat_f32(params.dfly2_corr_e, prev_n); // 1 half-width fused GEMV
++                ggml_tensor * corr_s   = ggml_add(ctx0, corr_h_s, corr_e_s);       // [n_corr_tot, 1]
++                const size_t  e_sz     = corr_s->nb[0];
++                sg_lin   = ggml_view_2d(ctx0, corr_s, n_corr_gate, 1, corr_s->nb[1], 0);
++                su_lin   = ggml_view_2d(ctx0, corr_s, n_corr_up,   1, corr_s->nb[1], (size_t) n_corr_gate * e_sz);
++                q_c_lin  = ggml_view_2d(ctx0, corr_s, n_corr_q,    1, corr_s->nb[1], (size_t) (n_corr_gate + n_corr_up) * e_sz);
++                gate_lin = ggml_view_2d(ctx0, corr_s, n_corr_bg,   1, corr_s->nb[1], (size_t) (n_corr_gate + n_corr_up + n_corr_q) * e_sz);
++            } else {
++                ggml_tensor * h_k_n = ggml_view_2d(ctx0, h_norm_all, n_embd, 1, h_norm_all->nb[1], (slot - 1) * h_norm_all->nb[1]);
++                ggml_tensor * z     = ggml_concat(ctx0, h_k_n, prev_n, 0); // [2*n_embd, 1]
++                sg_lin   = mul_mat_f32(m.corr_swiglu_gate, z);
++                su_lin   = mul_mat_f32(m.corr_swiglu_up,   z);
++                q_c_lin  = mul_mat_f32(m.corr_q_proj,      z);
++                gate_lin = mul_mat_f32(m.corr_block_gate,  z);
++            }
+ 
+-            // SwiGLU refinement
+-            ggml_tensor * sg = ggml_silu(ctx0, mul_mat_f32(m.corr_swiglu_gate, z));
+-            ggml_tensor * su = mul_mat_f32(m.corr_swiglu_up, z);
+-            ggml_tensor * out = ggml_add(ctx0, h_k, mul_mat_f32(m.corr_swiglu_down, ggml_mul(ctx0, sg, su)));
++            // SwiGLU refinement (single fused swiglu_split op)
++            ggml_tensor * sw_act = ggml_swiglu_split(ctx0, sg_lin, su_lin);
++            ggml_tensor * out = ggml_add(ctx0, h_k, mul_mat_f32(m.corr_swiglu_down, sw_act));
+ 
+             // Context cross-attention + block prefix attention
+             ggml_tensor * pos_slot = ggml_view_1d(ctx0, inp_ptr->pos_blk, 1, slot * inp_ptr->pos_blk->nb[0]);
+-            ggml_tensor * q_c_raw = ggml_reshape_3d(ctx0, mul_mat_f32(m.corr_q_proj, z), head_dim, n_head, 1);
++            ggml_tensor * q_c_raw = ggml_reshape_3d(ctx0, q_c_lin, head_dim, n_head, 1);
+             q_c_raw = build_norm(q_c_raw, m.corr_q_norm, nullptr, LLM_NORM_RMS, -1);
+             q_c_raw = build_rope_dfly2(q_c_raw, pos_slot);
+             ggml_tensor * q_c     = ggml_permute(ctx0, q_c_raw, 0, 2, 1, 3); // [head_dim, 1, n_head]
+@@ -667,15 +704,19 @@ struct llama_model_dfly2::graph : public llm_graph_context {
+                 ctx_attn = llama_mul_mat_hadamard(ctx0, ctx_attn, corr_v_rot);
+             }
+ 
+-            // Prefix slice 0..slot (slot + 1 tokens) in pure F32
+-            ggml_tensor * k_pre_s = ggml_cont(ctx0, ggml_view_3d(ctx0, k_pre, head_dim, slot + 1, n_head_kv,
+-                    k_pre->nb[1], k_pre->nb[2], 0));
+-            ggml_tensor * v_pre_s = ggml_cont(ctx0, ggml_view_3d(ctx0, v_pre, head_dim, slot + 1, n_head_kv,
+-                    v_pre->nb[1], v_pre->nb[2], 0));
+-            ggml_tensor * pre_attn = build_gqa_attn(q_c, k_pre_s, v_pre_s, nullptr, kq_scale, /*force_f32_sdpa=*/ true);
++            // Prefix slice 0..slot (slot + 1 tokens) in pure F32 using pre-transposed v_pre_t (zero cont/transpose)
++            ggml_tensor * k_pre_s   = ggml_view_3d(ctx0, k_pre, head_dim, slot + 1, n_head_kv,
++                    k_pre->nb[1], k_pre->nb[2], 0);
++            ggml_tensor * v_pre_t_s = ggml_view_3d(ctx0, v_pre_t, slot + 1, head_dim, n_head_kv,
++                    v_pre_t->nb[1], v_pre_t->nb[2], 0);
++            ggml_tensor * pre_kq = ggml_mul_mat(ctx0, k_pre_s, q_c); // [slot + 1, 1, n_head]
++            ggml_prec_set_acc(pre_kq, GGML_PREC_F32);
++            pre_kq = ggml_soft_max_ext(ctx0, pre_kq, nullptr, kq_scale, 0.0f);
++            ggml_tensor * pre_kqv = ggml_mul_mat(ctx0, v_pre_t_s, pre_kq); // [head_dim, 1, n_head]
++            ggml_prec_set_acc(pre_kqv, GGML_PREC_F32);
++            ggml_tensor * pre_attn = ggml_reshape_3d(ctx0, pre_kqv, head_dim, n_head, 1);
+ 
+             // Per-head gate: tanh(block_gate(z) + block_gate_bias[:, slot])
+-            ggml_tensor * gate_lin = mul_mat_f32(m.corr_block_gate, z); // [n_head, 1]
+             ggml_tensor * gate_b   = ggml_cont_1d(ctx0,
+                     ggml_view_2d(ctx0, m.corr_block_gate_bias, 1, n_head,
+                             m.corr_block_gate_bias->nb[1], slot * m.corr_block_gate_bias->nb[0]),
+@@ -684,7 +725,7 @@ struct llama_model_dfly2::graph : public llm_graph_context {
+             g = ggml_reshape_3d(ctx0, g, 1, n_head, 1);
+ 
+             ggml_tensor * combined = ggml_add(ctx0, ctx_attn, ggml_mul(ctx0, pre_attn, g)); // [head_dim, n_head, 1]
+-            combined = ggml_reshape_2d(ctx0, ggml_cont(ctx0, combined), head_dim * n_head, 1);
++            combined = ggml_reshape_2d(ctx0, combined, head_dim * n_head, 1);
+ 
+             ggml_tensor * h_s = ggml_add(ctx0, out, mul_mat_f32(m.corr_o_proj, combined)); // [n_embd, 1]
+ 
+@@ -699,23 +740,28 @@ struct llama_model_dfly2::graph : public llm_graph_context {
+             prev_idx = emb_is_dft ? dft_idx : ggml_reshape_1d(ctx0, tgt_tok_i32, 1);
+ 
+             if (!has_conf_head) {
+-                ggml_tensor * probs_s = ggml_soft_max(ctx0, logits_s); // F32 [n_vocab_dft, 1]
+-                ggml_tensor * p_top1  = ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, probs_s, 1, logits_s->ne[0]), dft_idx); // F32 [1, 1]
+-                top1_p_all = top1_p_all ? ggml_concat(ctx0, top1_p_all, p_top1, 1) : p_top1;
++                logits_all = logits_all ? ggml_concat(ctx0, logits_all, logits_s, 1) : logits_s;
++                dft_idx_vec.push_back(dft_idx);
+             }
+ 
+             draft_h_all = draft_h_all ? ggml_concat(ctx0, draft_h_all, h_s, 1)         : h_s;
+             tok_ids_all = tok_ids_all ? ggml_concat(ctx0, tok_ids_all, tgt_tok_f32, 1) : tgt_tok_f32;
+         }
+ 
+-        // 4. Confidence: AcceptRatePredictor head if present, else exact top-1 softmax probability
++        // 4. Confidence: AcceptRatePredictor head if present, else single batched softmax across all slots
+         ggml_tensor * conf_probs = nullptr; // F32 [1, n_draft]
+         if (has_conf_head) {
+             ggml_tensor * feat = ggml_l2_norm(ctx0, draft_h_all, hparams.f_norm_rms_eps);
+             ggml_tensor * conf_logits = ggml_add(ctx0, mul_mat_f32(m.conf_proj_w, feat), m.conf_proj_b);
+             conf_probs = ggml_sigmoid(ctx0, conf_logits); // [1, n_draft]
+         } else {
+-            conf_probs = top1_p_all;
++            ggml_tensor * probs_all = ggml_soft_max(ctx0, logits_all); // F32 [n_vocab_dft, n_draft]
++            const int64_t n_vocab_dft = probs_all->ne[0];
++            for (size_t k = 0; k < dft_idx_vec.size(); ++k) {
++                ggml_tensor * probs_k = ggml_view_2d(ctx0, probs_all, 1, n_vocab_dft, probs_all->nb[0], k * probs_all->nb[1]);
++                ggml_tensor * p_top1  = ggml_get_rows(ctx0, probs_k, dft_idx_vec[k]); // F32 [1, 1]
++                conf_probs = conf_probs ? ggml_concat(ctx0, conf_probs, p_top1, 1) : p_top1;
++            }
+         }
+ 
+         // Pack [target_tok_id, conf_prob, 0, ...] into res->t_h_nextn [n_embd, n_draft]
+diff --git a/src/models/qsa.cpp b/src/models/qsa.cpp
+index 9324fedae..01893b19e 100644
+--- a/src/models/qsa.cpp
++++ b/src/models/qsa.cpp
+@@ -3,6 +3,7 @@
+ #include "llama-memory-hybrid-idx.h"
+ 
+ #include <algorithm>
++#include <cstdlib>
+ 
+ // Qwen Sparse Attention (QSA): a compressed MQA indexer with one key head scores blocks of compress_ratio
+ // tokens, and every query attends only to the best blocks and its tail. The indexer keys live in
+@@ -81,6 +82,9 @@ public:
+     // set by build_qsa_sel when decode uses ggml_flash_attn_ext_rows (kv_rows) instead of a full-context mask
+     ggml_tensor * kv_rows       = nullptr; // I32 [n_sel_pad, 1]
+ 
++    // set by build_qsa_sel when multi-token verify (T=2..8) compacts K/V to a static union of top-K cells
++    ggml_tensor * kv_union_rows = nullptr; // I32 [n_union]
++
+     const llama_memory_hybrid_idx_context * mctx;
+     const uint32_t kpool;
+     const bool     causal_attn;
+@@ -305,7 +309,8 @@ ggml_tensor * llm_build_qsa_base::build_qsa_sel(
+     // flash attention requires an f16 mask
+     const ggml_type type_mask = cparams.flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32;
+ 
+-    inp_kpool->kv_rows = nullptr;
++    inp_kpool->kv_rows       = nullptr;
++    inp_kpool->kv_union_rows = nullptr;
+ 
+     // Single-token decode beyond the selection budget: pass the selected cell indices directly to
+     // ggml_flash_attn_ext_rows (kv_rows) instead of scattering a full [n_kv, 1] mask. Works on all
+@@ -378,6 +383,58 @@ ggml_tensor * llm_build_qsa_base::build_qsa_sel(
+         return sel;
+     };
+ 
++    // Multi-token verify (T=2..8) on long context: compact the full [n_kv, T] selection into a static
++    // union of M cells (with token-0 priority weights 2^(T-1-t) so verified prefix cells are never dropped)
++    // and gather K/V once in build_attn_qsa. Avoids scanning 40k+ cells on all GPUs using standard ggml ops.
++    auto try_compact_union = [&](ggml_tensor * sel) -> ggml_tensor * {
++        static const bool union_enabled = []() {
++            const char * env = std::getenv("LLAMA_QSA_UNION_VERIFY");
++            return !env || std::atoi(env) != 0;
++        }();
++        const uint32_t n_stream_chk = cparams.kv_unified ? 1u : ubatch.n_seqs_unq;
++        if (!union_enabled
++                || !hparams.indexer_kpool_own_block
++                || !cparams.flash_attn
++                || inp_kpool->dense_pick != nullptr
++                || n_stream_chk != 1u
++                || n_tokens <= 1
++                || n_tokens > 8) {
++            return sel;
++        }
++        static const int64_t env_union_k = []() -> int64_t {
++            const char * env = std::getenv("LLAMA_QSA_UNION_K");
++            return env ? std::atoi(env) : 0;
++        }();
++        const int64_t def_union = (n_tokens <= 4)
++            ? GGML_PAD(std::max<int64_t>(inp_kpool->n_sel + 992, 3072), 256)
++            : GGML_PAD(std::max<int64_t>(inp_kpool->n_sel + 1504, 3584), 256);
++        const int64_t n_union = (env_union_k >= inp_kpool->n_sel)
++            ? GGML_PAD(env_union_k, 256)
++            : def_union;
++        if (inp_kpool->n_kv < n_union * 3) {
++            return sel;
++        }
++
++        // Horner accumulation gives exact token-0 priority weights 2^(T-1-t) with fewer scale ops
++        ggml_tensor * sel_f32 = ggml_cast(ctx0, sel, GGML_TYPE_F32); // [n_kv, n_tokens]
++        ggml_tensor * live_f  = ggml_clamp(ctx0, ggml_scale_bias(ctx0, sel_f32, 1.0f, 1.0f), 0.0f, 1.0f);
++        ggml_tensor * u       = ggml_view_1d(ctx0, live_f, inp_kpool->n_kv, 0);
++        for (int64_t t = 1; t < n_tokens; ++t) {
++            ggml_tensor * slice_t = ggml_view_1d(ctx0, live_f, inp_kpool->n_kv, t * live_f->nb[1]);
++            u = ggml_add(ctx0, ggml_scale(ctx0, u, 2.0f), slice_t);
++        }
++
++        ggml_tensor * union_idx = ggml_top_k(ctx0, u, n_union); // I32 [n_union]
++        ggml_tensor * sel_t     = ggml_cont(ctx0, ggml_transpose(ctx0, sel)); // [n_tokens, n_kv]
++        ggml_tensor * mask_u_t  = ggml_get_rows(ctx0, sel_t, union_idx);      // F32 [n_tokens, n_union]
++        ggml_tensor * mask_u    = ggml_cast(ctx0, ggml_cont(ctx0, ggml_transpose(ctx0, mask_u_t)), type_mask); // [n_union, n_tokens]
++
++        inp_kpool->kv_union_rows = union_idx;
++        cb(union_idx, "indexer_kv_union_rows", il);
++        cb(mask_u, "indexer_sel_union", il);
++        return mask_u;
++    };
++
+     // keep the cells of the live picked pools and the tail, -inf elsewhere
+     // all retained cells are in the token's sequence, so the kq_mask is not needed
+     if (cparams.fused_top_k_mask) {
+@@ -388,7 +445,7 @@ ggml_tensor * llm_build_qsa_base::build_qsa_sel(
+         res->add_fused_node({LLM_FUSED_OP_TOP_K_MASK, sel, il});
+         cb(sel, "indexer_sel", il);
+ 
+-        return route_dense(sel);
++        return try_compact_union(route_dense(sel));
+     }
+ 
+     // the top blocks, then the tail with n_kv for missing cells
+@@ -454,7 +511,7 @@ ggml_tensor * llm_build_qsa_base::build_qsa_sel(
+     sel = ggml_cont(ctx0, sel);
+     cb(sel, "indexer_sel", il);
+ 
+-    return route_dense(sel);
++    return try_compact_union(route_dense(sel));
+ }
+ 
+ // Dense GQA self-attention over the cells that the QSA mask keeps.
+@@ -501,13 +558,30 @@ ggml_tensor * llm_build_qsa_base::build_attn_qsa(
+     ggml_tensor * v = mctx_cur->get_v(ctx0, il);
+ 
+     // the selection replaces the kq_mask: split it into the streams of the K view
+-    const int64_t n_stream = k->ne[3];
+-    ggml_tensor * kv_rows  = inp_kpool->kv_rows;
+-    int64_t       n_kv_max = inp_kpool->n_kv_max();
++    const int64_t n_stream      = k->ne[3];
++    ggml_tensor * kv_rows       = inp_kpool->kv_rows;
++    ggml_tensor * kv_union_rows = inp_kpool->kv_union_rows;
++    int64_t       n_kv_max      = inp_kpool->n_kv_max();
+     if (kv_rows) {
+         GGML_ASSERT(n_stream == 1 && sel->ne[0] == kv_rows->ne[0] && sel->ne[1] == 1);
+         sel      = ggml_reshape_4d(ctx0, sel, sel->ne[0], 1, 1, 1);
+         n_kv_max = 0; // ggml_flash_attn_ext_rows already restricts K/V to kv_rows (use_sparse must be false)
++    } else if (kv_union_rows) {
++        const int64_t head_dim_k = k->ne[0];
++        const int64_t head_dim_v = v->ne[0];
++        const int64_t n_head_kv  = k->ne[1];
++        const int64_t n_kv       = k->ne[2];
++        const int64_t n_union    = kv_union_rows->ne[0];
++        GGML_ASSERT(n_stream == 1 && !(v->nb[1] > v->nb[2]));
++        GGML_ASSERT(sel->ne[0] == n_union && sel->ne[1] == n_tokens);
++        ggml_tensor * k_2d = ggml_view_2d(ctx0, k, head_dim_k * n_head_kv, n_kv, k->nb[2], 0);
++        ggml_tensor * v_2d = ggml_view_2d(ctx0, v, head_dim_v * n_head_kv, n_kv, v->nb[2], 0);
++        ggml_tensor * k_u  = ggml_get_rows(ctx0, k_2d, kv_union_rows); // F32 [head_dim_k*n_head_kv, n_union]
++        ggml_tensor * v_u  = ggml_get_rows(ctx0, v_2d, kv_union_rows); // F32 [head_dim_v*n_head_kv, n_union]
++        k = ggml_reshape_4d(ctx0, k_u, head_dim_k, n_head_kv, n_union, 1);
++        v = ggml_reshape_4d(ctx0, v_u, head_dim_v, n_head_kv, n_union, 1);
++        sel      = ggml_reshape_4d(ctx0, sel, n_union, n_tokens, 1, 1);
++        n_kv_max = 0; // K/V already compacted to n_union cells
+     } else {
+         GGML_ASSERT(sel->ne[0] == k->ne[2] && sel->ne[1] % n_stream == 0);
+         sel = ggml_reshape_4d(ctx0, sel, sel->ne[0], sel->ne[1]/n_stream, 1, n_stream);
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 85eb49e13..7c6764827 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -2063,6 +2063,30 @@ private:
+ 
+             bool use_backend_sampling = task.params.sampling.backend_sampling;
+ 
++            // Auto-enable GPU backend greedy sampling (ggml_argmax) for pure greedy speculative verify:
++            // eliminates multi-MB per-round logits D2H + 248k CPU scan across all GPU backends (bit-exact).
++            const char * env_bg = std::getenv("LLAMA_SPEC_BACKEND_GREEDY");
++            const bool allow_auto_greedy = (!env_bg || std::atoi(env_bg) != 0);
++            if (!use_backend_sampling && allow_auto_greedy && spec != nullptr) {
++                const auto & sp = task.params.sampling;
++                const bool pure_greedy =
++                    sp.temp <= 0.0f &&
++                    sp.dynatemp_range == 0.0f &&
++                    sp.n_probs == 0 &&
++                    sp.grammar.empty() &&
++                    sp.logit_bias.empty() &&
++                    sp.reasoning_budget_tokens < 0 &&
++                    sp.mirostat == 0 &&
++                    sp.penalty_repeat == 1.0f &&
++                    sp.penalty_freq == 0.0f &&
++                    sp.penalty_present == 0.0f &&
++                    sp.dry_multiplier == 0.0f &&
++                    sp.xtc_probability == 0.0f;
++                if (pure_greedy) {
++                    use_backend_sampling = true;
++                }
++            }
++
+             // TODO: getting pre sampling logits is not yet supported with backend sampling
+             use_backend_sampling &= !need_pre_sample_logits;
+ 
+-- 
+2.43.0
+

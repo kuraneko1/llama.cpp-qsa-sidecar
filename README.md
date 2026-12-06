@@ -5,7 +5,7 @@
 [![Checkpoint](https://img.shields.io/badge/Checkpoint-Qwen3.8--27B--QSA--DFly2%20(Step%203100)-8250df)](https://huggingface.co/higa2515/Qwen3.8-27B-QSA-DFly2)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-Patches (`0001`–`0009`) for [llama.cpp](https://github.com/ggml-org/llama.cpp) tag `b13004` (commit `a105b1924`) adding:
+Patches (`0001`–`0010`) for [llama.cpp](https://github.com/ggml-org/llama.cpp) tag `b13004` (commit `a105b1924`) adding:
 
 1. **QSA v2 Indexer Sidecar (`--qsa-indexer`)** — attach Qwen Sparse Attention to any dense Qwen3.8-27B GGUF quantization at load time without repackaging the base model.
 2. **DFly2 Drafter Sidecar (`--spec-type draft-dfly2`)** — block-parallel speculative drafter sharing the target QSA KV cache and Top-K indices (zero draft KV cache, Hadamard-aware quantized KV support, `splits = 1`).
@@ -19,7 +19,7 @@ llama-server -m Qwen3.8-27B-UD-Q4_K_M.gguf --qsa-indexer qsa-indexer-v2.gguf --s
 llama-server -m Qwen3.8-27B-UD-Q4_K_M.gguf --qsa-indexer qsa-indexer-v2.gguf -md dfly2-p6c-Q4_K_M.gguf -ngld 99 --spec-draft-n-max 3
 ```
 
-Status: **Release complete — all 9 patches (`0001`–`0009`) verified on V100 32 GB (all-7-arch CUDA 12.9 build `sm_70`–`120a` passes) and apply cleanly via `git am` on `b13004`.** Future optional tuning (Turing+ benchmarks, multi-token verify `kv_rows`) is tracked in [issue #1](../../issues/1).
+Status: **Release complete — all 10 patches (`0001`–`0010`) verified on V100 32 GB (all-7-arch CUDA 12.9 build `sm_70`–`120a` passes) and apply cleanly via `git am` on `b13004`.** Future optional tuning (Turing+ benchmarks, native multi-token `kv_rows`) is tracked in [issue #1](../../issues/1).
 
 ---
 
@@ -43,8 +43,9 @@ Status: **Release complete — all 9 patches (`0001`–`0009`) verified on V100 
 | 0007 | `qsa : avoid kv_rows CPU fallback on MTP contexts and multi-token batches` — stops MTP draft contexts from inheriting QSA `auto_fkvr` and probes multi-token `kv_rows` batch support when `kv_unified` is enabled (fixes 3.25× 27k MTP slowdown on Volta / pre-Turing GPUs) |
 | 0008 | `spec : add online cost-model early stopping, EOG guard, and DFly2 top-1 softmax prob` — backend-agnostic online EMA expected-value draft truncation (`LLAMA_SPEC_ADAPTIVE=0` to disable) + EOG stop guard for `draft-mtp` and `draft-dfly2`, plus in-graph DFly2 top-1 softmax confidence when `conf_proj` is absent |
 | 0009 | `dfly2 : move Hadamard rotation to Q/O, hoist F16 KV cast, and reuse host scratch` — rotates small Q/O (`l_blk` rows) instead of 2,048-row K/V under quantized KV (`-ctk/-ctv q8_0`), casts `corr_ctx_k/v` to F16 once outside the slot loop, scalarizes `d2t` cast, and eliminates per-round host vector allocations (27k DFly2 `42.75 → 44.03 t/s`, `-2.95 ms/rnd`) |
+| 0010 | `spec,qsa,dfly2 : GPU backend greedy verify, QSA union gather, 10-slot graph arenas, and DFly2 corr fusion` — auto-enables GPU `ggml_argmax` backend sampling for pure greedy speculative verify (`LLAMA_SPEC_BACKEND_GREEDY=0` to disable), compacts long-context QSA verify (`T=2..8`) to a static Top-K union (`LLAMA_QSA_UNION_VERIFY=0` to disable), buckets `gf_res_prev` into 10 `n_tokens` arenas to stop CUDA/backend graph thrashing, splits & vertically fuses DFly2 `IntraBlockCorrection` projections (`corr_h`/`corr_e`), hoists norms/transpose/softmax, and fixes multi-slot adaptive detection (8k DFly2 `53.47 → 55.63 t/s`, 27k DFly2 `n_max=6` `41.21 → 47.54 t/s`, 27k MTP `52.02 → 54.79 t/s`) |
 
-40 files changed, +3940 / −359.
+42 files changed, +4237 / −375.
 
 ## Build
 
@@ -105,8 +106,8 @@ Full logs and tables are in [VERIFICATION.md](VERIFICATION.md).
 
 | Workload | QSA Baseline | QSA + DFly2 (`Q4_K_M`) | QSA + MTP (`n_max=3`) |
 |---|---:|---:|---:|
-| Short-context (`-c 8192`, math / code / ja avg) | 37.83 t/s | **53.47–54.17 t/s** (1.41–1.43×) | **62.04 t/s** (1.64×; math `70.04 t/s` @ `n_max=5`) |
-| 27.4k long-context (`-c 40960 -ctk q8_0 -ctv q8_0`) | 33.22 t/s | **44.03 t/s** (1.33×, needle PASS) | **52.02 t/s** (1.57×, prefill 37.87 s, needle PASS) |
+| Short-context (`-c 8192`, math / code / ja avg) | 37.83 t/s | **55.63 t/s** (1.47×; math `64.04 t/s`, `43.4 ms/rnd`) | **62.04 t/s** (1.64×; math `70.04 t/s` @ `n_max=5`) |
+| 27.4k long-context (`-c 40960 -ctk q8_0 -ctv q8_0`) | 33.22 t/s | **47.54 t/s** @ `n_max=6` (1.43×, `tau=3.05`, needle PASS) | **54.79 t/s** (1.65×, prefill 37.87 s, needle PASS) |
 | 64k single-token decode vs dense | **33.56 t/s** (+22.7% vs 27.36 dense) | — | — |
 
 ### Correctness & Build Checks
