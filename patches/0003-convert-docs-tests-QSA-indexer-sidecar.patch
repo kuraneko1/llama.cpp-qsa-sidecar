@@ -1,7 +1,7 @@
 From 99bb3b31aaef9dbb0dba9a9fd78c3da296172a73 Mon Sep 17 00:00:00 2001
 From: kuraneko1 <98832587+kuraneko1@users.noreply.github.com>
 Date: Sat, 5 Dec 2026 18:06:07 +0900
-Subject: [PATCH 03/11] convert, docs, tests : QSA indexer sidecar
+Subject: [PATCH 03/12] convert, docs, tests : QSA indexer sidecar
 
 - convert_qsa_indexer_to_gguf.py makes a sidecar from a merged QSA GGUF
   (tensors copied byte for byte) or from the training indexer weights in

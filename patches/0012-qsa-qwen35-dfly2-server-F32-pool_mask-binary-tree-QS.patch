@@ -1,0 +1,211 @@
+From e96cf17620a7d9e389f46e5ada1011480acacb2c Mon Sep 17 00:00:00 2001
+From: kuraneko1 <98832587+kuraneko1@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 08:36:46 +0900
+Subject: [PATCH 12/12] qsa/qwen35/dfly2/server: F32 pool_mask, binary-tree QSA
+ sum, swiglu_split GDN, skip unused copies
+
+---
+ src/models/delta-net-base.cpp   |  4 ++-
+ src/models/dfly2.cpp            |  7 +++--
+ src/models/models.h             |  2 +-
+ src/models/qsa.cpp              | 49 ++++++++++++++++++++++-----------
+ src/models/qwen35.cpp           |  7 +++--
+ tools/server/server-context.cpp | 16 +++++++++--
+ 6 files changed, 60 insertions(+), 25 deletions(-)
+
+diff --git a/src/models/delta-net-base.cpp b/src/models/delta-net-base.cpp
+index 4ea6fb757..2d5c7a53a 100644
+--- a/src/models/delta-net-base.cpp
++++ b/src/models/delta-net-base.cpp
+@@ -279,7 +279,9 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_replay(
+             ggml_row_size(result->type, S_v*H_v*n_seq_tokens*n_seqs));
+     ggml_build_forward_expand(gf, ggml_cpy(ctx0, new_state, state_dst));
+ 
+-    store_inputs();
++    if (keep) {
++        store_inputs();
++    }
+ 
+     return output;
+ }
+diff --git a/src/models/dfly2.cpp b/src/models/dfly2.cpp
+index e787db51e..cccb2f995 100644
+--- a/src/models/dfly2.cpp
++++ b/src/models/dfly2.cpp
+@@ -132,7 +132,7 @@ static int64_t compute_dfly2_n_ctx_alloc(
+ 
+     if (n_ctx == 0 && kv_tgt) {
+         const auto & cells = kv_tgt->get_cells(seq_id);
+-        const uint32_t n_cells = cells.size();
++        const uint32_t n_cells = cells.used_max_p1();
+         for (uint32_t c = 0; c < n_cells; ++c) {
+             if (!cells.is_empty(c) && cells.seq_has(c, seq_id)) {
+                 const llama_pos p = cells.pos_get(c);
+@@ -607,7 +607,10 @@ struct llama_model_dfly2::graph : public llm_graph_context {
+             if (v_rot) {
+                 attn_out = llama_mul_mat_hadamard(ctx0, attn_out, v_rot);
+             }
+-            attn_out = ggml_reshape_2d(ctx0, ggml_cont(ctx0, attn_out), head_dim * n_head, l_blk);
++            if (!ggml_is_contiguous(attn_out)) {
++                attn_out = ggml_cont(ctx0, attn_out);
++            }
++            attn_out = ggml_reshape_2d(ctx0, attn_out, head_dim * n_head, l_blk);
+             if (gate) {
+                 attn_out = ggml_mul(ctx0, attn_out, ggml_sigmoid(ctx0, gate));
+             }
+diff --git a/src/models/models.h b/src/models/models.h
+index 28b4c60fd..64dae6bf3 100644
+--- a/src/models/models.h
++++ b/src/models/models.h
+@@ -14,7 +14,7 @@ class llama_memory_hybrid_idx_context;
+ static inline ggml_tensor * build_gdn_l2_norm(ggml_context * ctx, ggml_tensor * x, float eps) {
+     const float n = x->ne[0];
+ 
+-    return ggml_scale(ctx, ggml_rms_norm(ctx, x, eps/n), 1.0f/sqrtf(n));
++    return ggml_scale_inplace(ctx, ggml_rms_norm(ctx, x, eps/n), 1.0f/sqrtf(n));
+ }
+ 
+ //
+diff --git a/src/models/qsa.cpp b/src/models/qsa.cpp
+index 52419354d..acbc714ed 100644
+--- a/src/models/qsa.cpp
++++ b/src/models/qsa.cpp
+@@ -107,7 +107,7 @@ llm_build_qsa_base::llm_graph_input_kpool * llm_build_qsa_base::build_inp_kpool(
+     inp->k_idxs     = mctx_idx->build_input_k_idxs(ctx0, ubatch);
+     inp->pool_cells = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_pool);
+     inp->pool_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, n_pool);
+-    inp->pool_mask  = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_pool, n_tokens);
++    inp->pool_mask  = ggml_new_tensor_2d(ctx0, hparams.indexer_fp32 ? GGML_TYPE_F32 : GGML_TYPE_F16, n_pool, n_tokens);
+     inp->tail_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, n_tail, n_tokens);
+     ggml_set_input(inp->pool_cells);
+     ggml_set_input(inp->pool_idxs);
+@@ -174,14 +174,23 @@ static ggml_tensor * build_qsa_score_f32(
+     // rectify per head, then sum over the heads
+     dot = ggml_reshape_3d(ctx0, ggml_relu(ctx0, dot), n_pool, n_idx_h, n_tokens);
+ 
++    GGML_UNUSED(scale); // positive constant factor preserves top-k rank and >= 0 sign
+     ggml_tensor * score = nullptr;
+-    for (int64_t h = 0; h < n_idx_h; ++h) {
+-        ggml_tensor * slice = ggml_view_2d(ctx0, dot, n_pool, n_tokens, dot->nb[2], h*dot->nb[1]);
+-        score = score ? ggml_add(ctx0, score, slice) : ggml_cont(ctx0, slice);
++    if (n_idx_h == 4) {
++        ggml_tensor * h0 = ggml_view_2d(ctx0, dot, n_pool, n_tokens, dot->nb[2], 0*dot->nb[1]);
++        ggml_tensor * h1 = ggml_view_2d(ctx0, dot, n_pool, n_tokens, dot->nb[2], 1*dot->nb[1]);
++        ggml_tensor * h2 = ggml_view_2d(ctx0, dot, n_pool, n_tokens, dot->nb[2], 2*dot->nb[1]);
++        ggml_tensor * h3 = ggml_view_2d(ctx0, dot, n_pool, n_tokens, dot->nb[2], 3*dot->nb[1]);
++        score = ggml_add(ctx0, ggml_add(ctx0, h0, h1), ggml_add(ctx0, h2, h3));
++    } else {
++        for (int64_t h = 0; h < n_idx_h; ++h) {
++            ggml_tensor * slice = ggml_view_2d(ctx0, dot, n_pool, n_tokens, dot->nb[2], h*dot->nb[1]);
++            score = score ? ggml_add(ctx0, score, slice) : ggml_cont(ctx0, slice);
++        }
+     }
+-    score = ggml_scale(ctx0, score, scale);
+ 
+-    return ggml_add(ctx0, score, ggml_cast(ctx0, pool_mask, GGML_TYPE_F32));
++    ggml_tensor * mask_f32 = (pool_mask->type == GGML_TYPE_F32) ? pool_mask : ggml_cast(ctx0, pool_mask, GGML_TYPE_F32);
++    return ggml_add(ctx0, score, mask_f32);
+ }
+ 
+ // QSA attends to the top blocks of compress_ratio cells plus the tail, like the glm5-next k-pool indexer
+@@ -226,9 +235,17 @@ ggml_tensor * llm_build_qsa_base::build_qsa_sel(
+ 
+     // mean over the members; kpool is small, so summing slices beats a transpose plus sum_rows
+     ggml_tensor * pooled_new = nullptr;
+-    for (int64_t i = 0; i < kpool; ++i) {
+-        ggml_tensor * slice = ggml_view_2d(ctx0, rows, idx_dim, n_new, rows->nb[2], i*rows->nb[1]);
+-        pooled_new = pooled_new ? ggml_add(ctx0, pooled_new, slice) : ggml_cont(ctx0, slice);
++    if (kpool == 4) {
++        ggml_tensor * s0 = ggml_view_2d(ctx0, rows, idx_dim, n_new, rows->nb[2], 0*rows->nb[1]);
++        ggml_tensor * s1 = ggml_view_2d(ctx0, rows, idx_dim, n_new, rows->nb[2], 1*rows->nb[1]);
++        ggml_tensor * s2 = ggml_view_2d(ctx0, rows, idx_dim, n_new, rows->nb[2], 2*rows->nb[1]);
++        ggml_tensor * s3 = ggml_view_2d(ctx0, rows, idx_dim, n_new, rows->nb[2], 3*rows->nb[1]);
++        pooled_new = ggml_add(ctx0, ggml_add(ctx0, s0, s1), ggml_add(ctx0, s2, s3));
++    } else {
++        for (int64_t i = 0; i < kpool; ++i) {
++            ggml_tensor * slice = ggml_view_2d(ctx0, rows, idx_dim, n_new, rows->nb[2], i*rows->nb[1]);
++            pooled_new = pooled_new ? ggml_add(ctx0, pooled_new, slice) : ggml_cont(ctx0, slice);
++        }
+     }
+     pooled_new = ggml_scale(ctx0, pooled_new, 1.0f/(float) kpool);
+     pooled_new = build_norm(pooled_new, model.layers[il].index_k_norm, nullptr, LLM_NORM_RMS, il);
+@@ -350,17 +367,17 @@ ggml_tensor * llm_build_qsa_base::build_qsa_sel(
+         ggml_tensor * live    = ggml_concat(ctx0, live_pool, live_tail, 0); // F32 [n_sel]
+ 
+         // Map dead slots to row 0 (safe in-bounds) and mask them with -inf via log(0) = -inf, log(1) = 0.
+-        ggml_tensor * rows_live = ggml_cast(ctx0, ggml_mul(ctx0, ggml_cast(ctx0, sel_idx, GGML_TYPE_F32), live), GGML_TYPE_I32);
+-        ggml_tensor * mask_live = ggml_cast(ctx0, ggml_log(ctx0, live), type_mask);
++        ggml_tensor * rows_live_f32 = ggml_mul(ctx0, ggml_cast(ctx0, sel_idx, GGML_TYPE_F32), live);
++        ggml_tensor * mask_live     = ggml_cast(ctx0, ggml_log(ctx0, live), type_mask);
+ 
+         const int64_t n_pad = n_sel_pad - inp_kpool->n_sel;
+-        ggml_tensor * kv_rows = rows_live;
+-        ggml_tensor * mask    = mask_live;
+         if (n_pad > 0) {
+-            ggml_tensor * pad_rows = ggml_cast(ctx0, ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, n_pad), 0.0f), GGML_TYPE_I32);
+-            kv_rows = ggml_concat(ctx0, rows_live, pad_rows, 0);
+-            mask    = ggml_concat(ctx0, mask_live, ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, type_mask, n_pad), -INFINITY), 0);
++            rows_live_f32 = ggml_pad(ctx0, rows_live_f32, n_pad, 0, 0, 0);
+         }
++        ggml_tensor * kv_rows = ggml_cast(ctx0, rows_live_f32, GGML_TYPE_I32);
++        ggml_tensor * mask    = (n_pad > 0)
++            ? ggml_concat(ctx0, mask_live, ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, type_mask, n_pad), -INFINITY), 0)
++            : mask_live;
+ 
+         inp_kpool->kv_rows = ggml_reshape_2d(ctx0, kv_rows, n_sel_pad, 1);
+         mask               = ggml_reshape_2d(ctx0, mask, n_sel_pad, 1);
+diff --git a/src/models/qwen35.cpp b/src/models/qwen35.cpp
+index eee180ccb..5a1ac17be 100644
+--- a/src/models/qwen35.cpp
++++ b/src/models/qwen35.cpp
+@@ -387,9 +387,10 @@ ggml_tensor * llama_model_qwen35::graph::build_norm_gated(
+         ggml_tensor * gate,
+         int           layer) {
+     ggml_tensor * normalized = build_norm(input, weights, nullptr, LLM_NORM_RMS, layer);
+-    ggml_tensor * gated_silu = ggml_silu(ctx0, gate);
+-
+-    return ggml_mul(ctx0, normalized, gated_silu);
++    if (ggml_is_contiguous_1(gate)) {
++        return ggml_swiglu_split(ctx0, gate, normalized);
++    }
++    return ggml_mul(ctx0, normalized, ggml_silu(ctx0, gate));
+ }
+ 
+ ggml_tensor * llama_model_qwen35::graph::build_layer_attn(
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 86d9ee4ef..687d511b3 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -3911,7 +3911,17 @@ private:
+                             slot.spec_ckpt.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                         }
+ 
+-                        slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
++                        // Only n-gram speculators read slot.spec_prompt; skip full-context copy for DFly2/MTP/etc.
++                        bool spec_needs_prompt = false;
++                        for (const auto t : params_base.speculative.types) {
++                            if (t >= COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE) {
++                                spec_needs_prompt = true;
++                                break;
++                            }
++                        }
++                        if (spec_needs_prompt) {
++                            slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
++                        }
+ 
+                         const bool spec_reject = slot.use_spec_rejection();
+ 
+@@ -4935,7 +4945,9 @@ private:
+ 
+             // verify and try to accept the draft
+             {
+-                common_sampler_ptr smpl_save(common_sampler_clone(slot.smpl.get()));
++                const bool need_smpl_save = (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL) ||
++                    (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(ctx_tgt));
++                common_sampler_ptr smpl_save(need_smpl_save ? common_sampler_clone(slot.smpl.get()) : nullptr);
+ 
+                 GGML_ASSERT(spec_i_batch.size() == n_draft + 1);
+                 GGML_ASSERT(slot.spec_draft_q.empty() || (slot.spec_draft_q.size() == slot.spec_draft.size()));
+-- 
+2.43.0
+
