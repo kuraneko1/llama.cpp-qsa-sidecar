@@ -1,0 +1,386 @@
+From 1fa1f991aa13bfa85d497a44c25a4013d0e1ee6d Mon Sep 17 00:00:00 2001
+From: kuraneko1 <98832587+kuraneko1@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 08:24:07 +0900
+Subject: [PATCH 11/11] mtp/qsa/dfly2: KV-only MTP catch-up, greedy argmax
+ draft/verify, is_synced, fused_kv_rows_batch
+
+---
+ common/speculative.cpp | 11 +++++++++-
+ src/llama-context.cpp  | 32 ++++++++++++++++-----------
+ src/llama-context.h    |  5 +++++
+ src/llama-cparams.h    |  3 ++-
+ src/models/dfly2.cpp   | 49 ++++++++++++++++++++++++------------------
+ src/models/qsa.cpp     | 27 ++++++++++++++++-------
+ src/models/qwen35.cpp  | 46 ++++++++++++++++++++++++++++++++++++---
+ 7 files changed, 127 insertions(+), 46 deletions(-)
+
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index 491384250..4525cc712 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -2109,6 +2109,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+     std::vector<int32_t> verify_row0; // [n_seq] device row of the first verify row, see verify_h_rows
+ 
+     common_speculative_cost_controller cost_ctrl { /*per_slot=*/ true };
++    bool use_backend_greedy = false;
+ 
+     common_speculative_impl_draft_mtp(const common_params_speculative & params, uint32_t n_seq)
+         : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_MTP, n_seq, params.draft.n_max)
+@@ -2146,15 +2147,23 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+ 
+         // offload draft sampling to the backend
+         backend_chains.assign(n_seq, nullptr);
++        const bool mtp_use_greedy_argmax = this->params.backend_sampling && !this->params.probabilistic
++            && this->params.p_min <= 0.0f && !cost_ctrl.enabled;
++        use_backend_greedy = mtp_use_greedy_argmax;
+         if (this->params.backend_sampling) {
+             for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                 llama_sampler * chain = llama_sampler_chain_init(llama_sampler_chain_default_params());
+-                llama_sampler_chain_add(chain, llama_sampler_init_top_k(10));
++                if (mtp_use_greedy_argmax) {
++                    llama_sampler_chain_add(chain, llama_sampler_init_greedy());
++                } else {
++                    llama_sampler_chain_add(chain, llama_sampler_init_top_k(10));
++                }
+ 
+                 if (!llama_set_sampler(ctx_dft, seq_id, chain)) {
+                     SPC_WRN("backend offload failed for seq_id=%d; using CPU sampler\n", (int) seq_id);
+                     llama_sampler_free(chain);
+                     chain = nullptr;
++                    use_backend_greedy = false;
+                 }
+                 backend_chains[seq_id] = chain;
+             }
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 4c81481d3..71028efa2 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -711,15 +711,18 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
+     if (cparams.auto_fkvr) {
+         cparams.fused_kv_rows = cparams.flash_attn;
+         resolve(llm_fused_op_flash_attn_kv_rows_probe, cparams.fused_kv_rows);
+-        if (cparams.fused_kv_rows && cparams.kv_unified && cparams.n_ubatch >= 2) {
+-            // kv_unified emits kv_rows for multi-token batches (prefill, verify, MTP catch-up) as well as
+-            // single-token decode; disable if the backend only supports kv_rows for n_tokens_per_seq == 1.
++        cparams.fused_kv_rows_batch = cparams.fused_kv_rows;
++        if (cparams.fused_kv_rows && cparams.n_ubatch >= 2) {
+             static const llm_fused_op_probe llm_fused_op_flash_attn_kv_rows_batch_probe = {
+                 /*.op               =*/ LLM_FUSED_OP_FLASH_ATTN_KV_ROWS,
+                 /*.name             =*/ "Flash Attention over K/V rows (batch)",
+                 /*.n_tokens_per_seq =*/ 2,
+             };
+-            resolve(llm_fused_op_flash_attn_kv_rows_batch_probe, cparams.fused_kv_rows);
++            resolve(llm_fused_op_flash_attn_kv_rows_batch_probe, cparams.fused_kv_rows_batch);
++            if (cparams.kv_unified) {
++                // kv_unified emits kv_rows for multi-token batches as well as single-token decode
++                cparams.fused_kv_rows = cparams.fused_kv_rows_batch;
++            }
+         }
+         cparams.auto_fkvr = false;
+     }
+@@ -958,8 +961,12 @@ void llama_context::synchronize() {
+     if (!sched) {
+         return;
+     }
++    if (is_synced && n_queued_tokens == 0) {
++        return;
++    }
+ 
+     ggml_backend_sched_synchronize(sched.get());
++    is_synced = true;
+ 
+     // FIXME: if multiple single tokens are evaluated without a synchronization,
+     // the stats will be added to the prompt evaluation stats
+@@ -3422,16 +3429,16 @@ ggml_status llama_context::graph_compute(
+     int n_threads        = batched ? cparams.n_threads_batch : cparams.n_threads;
+     ggml_threadpool_t tp = batched ? threadpool_batch        : threadpool;
+ 
+-    decltype(ggml_threadpool_pause) * pause_fn = nullptr;
+-
+-    if (backend_cpu != nullptr) {
++    if (backend_cpu != nullptr && !cpu_procs_resolved) {
+         auto * reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend_cpu));
+-        auto * set_threadpool_fn = (decltype(ggml_backend_cpu_set_threadpool) *) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cpu_set_threadpool");
+-        if (set_threadpool_fn) {
+-            set_threadpool_fn(backend_cpu, tp);
+-        }
+-        pause_fn = (decltype(ggml_threadpool_pause) *) ggml_backend_reg_get_proc_address(reg, "ggml_threadpool_pause");
++        cpu_set_threadpool_fn   = (decltype(ggml_backend_cpu_set_threadpool) *) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cpu_set_threadpool");
++        cpu_threadpool_pause_fn = (decltype(ggml_threadpool_pause) *) ggml_backend_reg_get_proc_address(reg, "ggml_threadpool_pause");
++        cpu_procs_resolved = true;
++    }
++    if (cpu_set_threadpool_fn) {
++        cpu_set_threadpool_fn(backend_cpu, tp);
+     }
++    auto * pause_fn = cpu_threadpool_pause_fn;
+ 
+     // set the number of threads for all the backends
+     for (const auto & set_n_threads_fn : set_n_threads_fns) {
+@@ -3439,6 +3446,7 @@ ggml_status llama_context::graph_compute(
+     }
+ 
+     copy_experts.reset();
++    is_synced = false;
+ 
+     auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
+     if (status != GGML_STATUS_SUCCESS) {
+diff --git a/src/llama-context.h b/src/llama-context.h
+index ce73c8d98..1ffc668e8 100644
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -470,6 +470,11 @@ private:
+     llm_graph_result_ptr gf_res_reserve;
+ 
+     llm_graph_result * gf_res_prev_active = nullptr;
++    bool is_synced = true;
++
++    decltype(ggml_backend_cpu_set_threadpool) * cpu_set_threadpool_fn = nullptr;
++    decltype(ggml_threadpool_pause)           * cpu_threadpool_pause_fn = nullptr;
++    bool cpu_procs_resolved = false;
+ 
+     // host buffer for the model output (logits and embeddings)
+     ggml_backend_buffer_ptr buf_output;
+diff --git a/src/llama-cparams.h b/src/llama-cparams.h
+index ad067c70e..1f2051021 100644
+--- a/src/llama-cparams.h
++++ b/src/llama-cparams.h
+@@ -46,7 +46,8 @@ struct llama_cparams {
+     bool auto_fhc;
+     bool fused_top_k_mask;   // use fused top-k sparse attention mask
+     bool auto_ftkm;
+-    bool fused_kv_rows;      // unified cache: attend to the cells of each sequence only (ggml_flash_attn_ext_rows)
++    bool fused_kv_rows;
++    bool fused_kv_rows_batch;      // unified cache: attend to the cells of each sequence only (ggml_flash_attn_ext_rows)
+     bool auto_fkvr;
+     bool no_perf;
+     bool op_offload;
+diff --git a/src/models/dfly2.cpp b/src/models/dfly2.cpp
+index dac9994c7..e787db51e 100644
+--- a/src/models/dfly2.cpp
++++ b/src/models/dfly2.cpp
+@@ -108,11 +108,14 @@ static int64_t compute_dfly2_n_ctx_alloc(
+         llama_seq_id seq_id,
+         llama_pos pos_anchor,
+         int32_t qsa_sel_row,
++        int64_t l_blk,
++        bool flash_attn,
+         bool is_reserve) {
+     if (is_reserve) {
+         // Reserve enough compute buffer for a full QSA selection window (2080 -> 2304)
+         const int64_t kv_sz = kv_tgt ? (int64_t) kv_tgt->get_size() : 2304;
+-        return std::min<int64_t>(2304, GGML_PAD(std::max<int64_t>(kv_sz, 256), 256));
++        const int64_t n_tot = std::min<int64_t>(2304, GGML_PAD(std::max<int64_t>(kv_sz + l_blk, 256), 256));
++        return flash_attn ? std::max<int64_t>(1, n_tot - l_blk) : n_tot;
+     }
+ 
+     int64_t n_ctx = 0;
+@@ -140,6 +143,10 @@ static int64_t compute_dfly2_n_ctx_alloc(
+         }
+     }
+ 
++    if (flash_attn) {
++        const int64_t n_tot = GGML_PAD(std::max<int64_t>(n_ctx, 1) + l_blk, 256);
++        return n_tot - l_blk;
++    }
+     return GGML_PAD(std::max<int64_t>(n_ctx, 1), 256);
+ }
+ 
+@@ -315,7 +322,8 @@ public:
+         }
+         const int64_t cur_n_ctx = compute_dfly2_n_ctx_alloc(
+                 hparams, params.cparams.ctx_other, cur_kv,
+-                params.dfly2_seq_id, params.dfly2_pos_anchor, params.dfly2_qsa_sel_row, false);
++                params.dfly2_seq_id, params.dfly2_pos_anchor, params.dfly2_qsa_sel_row,
++                1 + cur_n_draft, params.cparams.flash_attn, false);
+         if (cur_n_ctx != n_ctx_alloc) {
+             return false;
+         }
+@@ -430,8 +438,9 @@ struct llama_model_dfly2::graph : public llm_graph_context {
+         const uint32_t seq_stream = is_reserve ? 0 : kv_tgt->get_stream(params.dfly2_seq_id);
+         const int64_t n_ctx_alloc = compute_dfly2_n_ctx_alloc(
+                 hparams, cparams.ctx_other, kv_tgt,
+-                params.dfly2_seq_id, params.dfly2_pos_anchor, params.dfly2_qsa_sel_row, is_reserve);
+-        const int64_t n_total = n_ctx_alloc + l_blk;
++                params.dfly2_seq_id, params.dfly2_pos_anchor, params.dfly2_qsa_sel_row,
++                l_blk, cparams.flash_attn, is_reserve);
++        const int64_t n_total     = n_ctx_alloc + l_blk;
+ 
+         // Register custom DFly2 graph inputs
+         auto inp = std::make_unique<llm_graph_input_dfly2>(
+@@ -548,13 +557,13 @@ struct llama_model_dfly2::graph : public llm_graph_context {
+             if (k_rot) {
+                 k_blk = llama_mul_mat_hadamard(ctx0, k_blk, k_rot);
+             }
+-            k_blk = ggml_permute(ctx0, k_blk, 0, 2, 1, 3); // [head_dim, l_blk, n_head_kv]
++            ggml_tensor * k_blk_2d = ggml_reshape_2d(ctx0, k_blk, n_embd_gqa, l_blk);
+ 
+             ggml_tensor * v_blk = ggml_reshape_3d(ctx0, mul_mat_f32(layer.wv, hn), head_dim, n_head_kv, l_blk);
+             if (v_rot) {
+                 v_blk = llama_mul_mat_hadamard(ctx0, v_blk, v_rot);
+             }
+-            v_blk = ggml_permute(ctx0, v_blk, 0, 2, 1, 3); // [head_dim, l_blk, n_head_kv]
++            ggml_tensor * v_blk_2d = ggml_reshape_2d(ctx0, v_blk, n_embd_gqa, l_blk);
+ 
+             // Gather target paired-layer K/V rows (kept in rotated basis — zero 2048-row Hadamard un-rotation!)
+             ggml_tensor * k_store = kv_tgt->get_k_storage(il_tgt);
+@@ -563,9 +572,7 @@ struct llama_model_dfly2::graph : public llm_graph_context {
+ 
+             ggml_tensor * k_stream = ggml_view_2d(ctx0, k_store, n_embd_gqa, kv_size,
+                     k_store->nb[1], seq_stream * k_store->nb[2]);
+-            ggml_tensor * k_tgt = ggml_get_rows(ctx0, k_stream, inp_ptr->ctx_cells[il]); // F32 [n_embd_gqa, n_ctx_alloc]
+-            k_tgt = ggml_reshape_3d(ctx0, k_tgt, head_dim, n_head_kv, n_ctx_alloc);
+-            k_tgt = ggml_permute(ctx0, k_tgt, 0, 2, 1, 3); // [head_dim, n_ctx_alloc, n_head_kv]
++            ggml_tensor * k_tgt_2d = ggml_get_rows(ctx0, k_stream, inp_ptr->ctx_cells[il]); // F32 [n_embd_gqa, n_ctx_alloc]
+ 
+             ggml_tensor * v_stream = nullptr;
+             if (!v_trans) {
+@@ -576,25 +583,25 @@ struct llama_model_dfly2::graph : public llm_graph_context {
+                         v_store->nb[1], seq_stream * v_store->nb[2]);
+                 v_stream = ggml_cont(ctx0, ggml_transpose(ctx0, v_stream));
+             }
+-            ggml_tensor * v_tgt = ggml_get_rows(ctx0, v_stream, inp_ptr->ctx_cells[il]); // F32 [n_embd_gqa, n_ctx_alloc]
+-            v_tgt = ggml_reshape_3d(ctx0, v_tgt, head_dim, n_head_kv, n_ctx_alloc);
+-            v_tgt = ggml_permute(ctx0, v_tgt, 0, 2, 1, 3); // [head_dim, n_ctx_alloc, n_head_kv]
++            ggml_tensor * v_tgt_2d = ggml_get_rows(ctx0, v_stream, inp_ptr->ctx_cells[il]); // F32 [n_embd_gqa, n_ctx_alloc]
+ 
+-            // Materialize contiguous K/V once (cast to F16 before concat when FA is on: halves concat traffic & eliminates per-slot casts)
+-            ggml_tensor * k_tgt_c = cparams.flash_attn ? ggml_cast(ctx0, k_tgt, GGML_TYPE_F16) : ggml_cont(ctx0, k_tgt);
+-            ggml_tensor * v_tgt_c = cparams.flash_attn ? ggml_cast(ctx0, v_tgt, GGML_TYPE_F16) : ggml_cont(ctx0, v_tgt);
+-            ggml_tensor * k_blk_c = cparams.flash_attn ? ggml_cast(ctx0, k_blk, GGML_TYPE_F16) : ggml_cont(ctx0, k_blk);
+-            ggml_tensor * v_blk_c = cparams.flash_attn ? ggml_cast(ctx0, v_blk, GGML_TYPE_F16) : ggml_cont(ctx0, v_blk);
++            // Cast to F16 while 2D-contiguous and concat along outer dim 1 before zero-copy permute
++            ggml_tensor * k_tgt_c = cparams.flash_attn ? ggml_cast(ctx0, k_tgt_2d, GGML_TYPE_F16) : k_tgt_2d;
++            ggml_tensor * v_tgt_c = cparams.flash_attn ? ggml_cast(ctx0, v_tgt_2d, GGML_TYPE_F16) : v_tgt_2d;
++            ggml_tensor * k_blk_c = cparams.flash_attn ? ggml_cast(ctx0, k_blk_2d, GGML_TYPE_F16) : k_blk_2d;
++            ggml_tensor * v_blk_c = cparams.flash_attn ? ggml_cast(ctx0, v_blk_2d, GGML_TYPE_F16) : v_blk_2d;
+ 
+             if ((uint32_t) il == ci) {
+-                corr_ctx_k = k_tgt_c;
+-                corr_ctx_v = v_tgt_c;
++                corr_ctx_k = ggml_permute(ctx0, ggml_reshape_3d(ctx0, k_tgt_c, head_dim, n_head_kv, n_ctx_alloc), 0, 2, 1, 3);
++                corr_ctx_v = ggml_permute(ctx0, ggml_reshape_3d(ctx0, v_tgt_c, head_dim, n_head_kv, n_ctx_alloc), 0, 2, 1, 3);
+                 corr_k_rot = k_rot;
+                 corr_v_rot = v_rot;
+             }
+ 
+-            ggml_tensor * k_all = ggml_concat(ctx0, k_tgt_c, k_blk_c, 1); // [head_dim, n_total, n_head_kv]
+-            ggml_tensor * v_all = ggml_concat(ctx0, v_tgt_c, v_blk_c, 1);
++            ggml_tensor * k_all_2d = ggml_concat(ctx0, k_tgt_c, k_blk_c, 1); // [n_embd_gqa, n_total]
++            ggml_tensor * v_all_2d = ggml_concat(ctx0, v_tgt_c, v_blk_c, 1);
++            ggml_tensor * k_all    = ggml_permute(ctx0, ggml_reshape_3d(ctx0, k_all_2d, head_dim, n_head_kv, n_total), 0, 2, 1, 3);
++            ggml_tensor * v_all    = ggml_permute(ctx0, ggml_reshape_3d(ctx0, v_all_2d, head_dim, n_head_kv, n_total), 0, 2, 1, 3);
+ 
+             ggml_tensor * attn_out = build_gqa_attn(q_cur, k_all, v_all, inp_ptr->blk_masks[il], kq_scale); // [head_dim, n_head, l_blk]
+             if (v_rot) {
+diff --git a/src/models/qsa.cpp b/src/models/qsa.cpp
+index 01893b19e..52419354d 100644
+--- a/src/models/qsa.cpp
++++ b/src/models/qsa.cpp
+@@ -574,14 +574,25 @@ ggml_tensor * llm_build_qsa_base::build_attn_qsa(
+         const int64_t n_union    = kv_union_rows->ne[0];
+         GGML_ASSERT(n_stream == 1 && !(v->nb[1] > v->nb[2]));
+         GGML_ASSERT(sel->ne[0] == n_union && sel->ne[1] == n_tokens);
+-        ggml_tensor * k_2d = ggml_view_2d(ctx0, k, head_dim_k * n_head_kv, n_kv, k->nb[2], 0);
+-        ggml_tensor * v_2d = ggml_view_2d(ctx0, v, head_dim_v * n_head_kv, n_kv, v->nb[2], 0);
+-        ggml_tensor * k_u  = ggml_get_rows(ctx0, k_2d, kv_union_rows); // F32 [head_dim_k*n_head_kv, n_union]
+-        ggml_tensor * v_u  = ggml_get_rows(ctx0, v_2d, kv_union_rows); // F32 [head_dim_v*n_head_kv, n_union]
+-        k = ggml_reshape_4d(ctx0, k_u, head_dim_k, n_head_kv, n_union, 1);
+-        v = ggml_reshape_4d(ctx0, v_u, head_dim_v, n_head_kv, n_union, 1);
+-        sel      = ggml_reshape_4d(ctx0, sel, n_union, n_tokens, 1, 1);
+-        n_kv_max = 0; // K/V already compacted to n_union cells
++        if (cparams.fused_kv_rows_batch) {
++            kv_rows  = ggml_reshape_2d(ctx0, kv_union_rows, n_union, 1);
++            sel      = ggml_reshape_4d(ctx0, sel, n_union, n_tokens, 1, 1);
++            n_kv_max = 0;
++        } else {
++            ggml_tensor * k_2d = ggml_view_2d(ctx0, k, head_dim_k * n_head_kv, n_kv, k->nb[2], 0);
++            ggml_tensor * v_2d = ggml_view_2d(ctx0, v, head_dim_v * n_head_kv, n_kv, v->nb[2], 0);
++            ggml_tensor * k_u  = ggml_get_rows(ctx0, k_2d, kv_union_rows); // F32 [head_dim_k*n_head_kv, n_union]
++            ggml_tensor * v_u  = ggml_get_rows(ctx0, v_2d, kv_union_rows); // F32 [head_dim_v*n_head_kv, n_union]
++            // Cast to F16 while 2D-contiguous before build_attn_mha permutes K/V
++            if (cparams.flash_attn) {
++                k_u = ggml_cast(ctx0, k_u, GGML_TYPE_F16);
++                v_u = ggml_cast(ctx0, v_u, GGML_TYPE_F16);
++            }
++            k = ggml_reshape_4d(ctx0, k_u, head_dim_k, n_head_kv, n_union, 1);
++            v = ggml_reshape_4d(ctx0, v_u, head_dim_v, n_head_kv, n_union, 1);
++            sel      = ggml_reshape_4d(ctx0, sel, n_union, n_tokens, 1, 1);
++            n_kv_max = 0; // K/V already compacted to n_union cells
++        }
+     } else {
+         GGML_ASSERT(sel->ne[0] == k->ne[2] && sel->ne[1] % n_stream == 0);
+         sel = ggml_reshape_4d(ctx0, sel, sel->ne[0], sel->ne[1]/n_stream, 1, n_stream);
+diff --git a/src/models/qwen35.cpp b/src/models/qwen35.cpp
+index fbe8b902e..eee180ccb 100644
+--- a/src/models/qwen35.cpp
++++ b/src/models/qwen35.cpp
+@@ -683,8 +683,7 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
+ 
+     res->add_input(std::move(inp));
+ 
+-    ggml_tensor * inp_pos     = build_inp_pos();
+-    ggml_tensor * inp_out_ids = build_inp_out_ids();
++    ggml_tensor * inp_pos = build_inp_pos();
+ 
+     auto * inp_attn = build_attn_inp_kv();
+ 
+@@ -705,6 +704,44 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
+     cur = build_norm(cur, layer.attn_norm, nullptr, LLM_NORM_RMS, il);
+     cb(cur, "mtp_attn_norm", il);
+ 
++    if (n_outputs == 0 && !cparams.training && (!cparams.embeddings_nextn || cparams.embeddings_nextn_masked)) {
++        // Catch-up decode (process()): only populate blk.64 KV cache; skip Q, dense FlashAttn, Wo, 27B FFN, and LM head
++        ggml_tensor * Kcur = nullptr;
++        ggml_tensor * Vcur = nullptr;
++        if (layer.wqkv) {
++            auto [Q_unused, K_tmp, V_tmp] = build_qkv(layer, cur,
++                    n_embd_head * 2, n_head,
++                    n_embd_head,     n_head_kv,
++                    n_embd_head,     n_head_kv,
++                    il, false);
++            GGML_UNUSED(Q_unused);
++            Kcur = K_tmp;
++            Vcur = V_tmp;
++        } else {
++            Kcur = build_lora_mm(layer.wk, cur);
++            Vcur = build_lora_mm(layer.wv, cur);
++        }
++        Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens);
++        Kcur = build_norm(Kcur, layer.attn_k_norm, nullptr, LLM_NORM_RMS, il);
++        Kcur = build_rope(Kcur, inp_pos, il);
++        Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
++
++        if (inp_attn->self_k_rot[il]) {
++            Kcur = llama_mul_mat_hadamard(ctx0, Kcur, inp_attn->self_k_rot[il]);
++        }
++        if (inp_attn->self_v_rot[il]) {
++            Vcur = llama_mul_mat_hadamard(ctx0, Vcur, inp_attn->self_v_rot[il]);
++        }
++        const auto * mctx_cur = inp_attn->mctx;
++        ggml_build_forward_expand(gf, Vcur);
++        ggml_build_forward_expand(gf, Kcur);
++        ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, Kcur, inp_attn->get_k_idxs(), il));
++        ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, Vcur, inp_attn->get_v_idxs(), il));
++        res->t_h_nextn = nullptr;
++        res->t_logits  = nullptr;
++        return;
++    }
++
+     auto [Qcur_full, Kcur, Vcur] = build_qkv(layer, cur,
+             n_embd_head * 2, n_head,
+             n_embd_head,     n_head_kv,
+@@ -777,7 +814,10 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
+     cb(cur, "h_nextn", -1);
+     res->t_h_nextn = cur;
+ 
+-    cur = ggml_get_rows(ctx0, cur, inp_out_ids);
++    if (n_outputs < n_tokens) {
++        ggml_tensor * inp_out_ids = build_inp_out_ids();
++        cur = ggml_get_rows(ctx0, cur, inp_out_ids);
++    }
+     cb(cur, "mtp_shared_head_norm", -1);
+ 
+     ggml_tensor * head_w = layer.nextn.shared_head_head ? layer.nextn.shared_head_head : model.output;
+-- 
+2.43.0
+
