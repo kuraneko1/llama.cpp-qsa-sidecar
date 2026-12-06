@@ -1,7 +1,7 @@
 From e96cf17620a7d9e389f46e5ada1011480acacb2c Mon Sep 17 00:00:00 2001
 From: kuraneko1 <98832587+kuraneko1@users.noreply.github.com>
 Date: Mon, 7 Dec 2026 08:36:46 +0900
-Subject: [PATCH 12/12] qsa/qwen35/dfly2/server: F32 pool_mask, binary-tree QSA
+Subject: [PATCH 12/13] qsa/qwen35/dfly2/server: F32 pool_mask, binary-tree QSA
  sum, swiglu_split GDN, skip unused copies
 
 ---
