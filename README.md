@@ -1,7 +1,8 @@
 # llama.cpp QSA & DFly2 Sidecar Patches
 
 [![llama.cpp](https://img.shields.io/badge/llama.cpp-b13004%20(a105b1924)-1f6feb)](https://github.com/ggml-org/llama.cpp)
-[![Weights](https://img.shields.io/badge/Hugging%20Face-Qwen3.8--27B--QSA--DFly2-ff9d00)](https://huggingface.co/higa2515/Qwen3.8-27B-QSA-DFly2)
+[![GGUF](https://img.shields.io/badge/Hugging%20Face-Qwen3.8--27B--QSA--DFly2--GGUF-ff9d00)](https://huggingface.co/higa2515/Qwen3.8-27B-QSA-DFly2-GGUF)
+[![Checkpoint](https://img.shields.io/badge/Checkpoint-Qwen3.8--27B--QSA--DFly2%20(Step%203100)-8250df)](https://huggingface.co/higa2515/Qwen3.8-27B-QSA-DFly2)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
 Patches (`0001`–`0008`) for [llama.cpp](https://github.com/ggml-org/llama.cpp) tag `b13004` (commit `a105b1924`) adding:
@@ -62,7 +63,7 @@ cmake --build build -j
 
 ## Usage
 
-Prebuilt sidecar weights (`qsa-indexer-v2.gguf` and `dfly2-p6c-angelspec-v2` in BF16 / Q8_0 / Q4_K_M) are hosted at **[higa2515/Qwen3.8-27B-QSA-DFly2](https://huggingface.co/higa2515/Qwen3.8-27B-QSA-DFly2)**.
+Prebuilt GGUF sidecars (`qsa-indexer-v2.gguf` and `dfly2-p6c` in Q4_K_M / Q8_0 / BF16) are hosted at **[higa2515/Qwen3.8-27B-QSA-DFly2-GGUF](https://huggingface.co/higa2515/Qwen3.8-27B-QSA-DFly2-GGUF)**, and the original Step 3100 BF16 safetensors checkpoint is at **[higa2515/Qwen3.8-27B-QSA-DFly2](https://huggingface.co/higa2515/Qwen3.8-27B-QSA-DFly2)**.
 
 ```sh
 # Convert QSA indexer from a merged QSA GGUF (byte-exact copy)
@@ -128,4 +129,4 @@ Full logs and tables are in [VERIFICATION.md](VERIFICATION.md).
 - **Tencent Hunyuan Hy4-Flash:** [Tencent-Hunyuan/Hy4-flash](https://github.com/Tencent-Hunyuan/Hy4-flash) — sparse-attention + DFly2 co-design reference.
 - **Qwen3.5 / Qwen3.8 & QSA reference:** [higa2515/Qwen3.8-27B-QSA-BF16](https://huggingface.co/higa2515/Qwen3.8-27B-QSA-BF16) (`indexer.py`, `modeling_qsa.py`), [higa2515/Qwen3.8-27B-QSA-GGUF](https://huggingface.co/higa2515/Qwen3.8-27B-QSA-GGUF).
 - **Strata:** [Niko1221/Strata](https://github.com/Niko1221/Strata) (MIT) — online expected-value cost-model controller (`hy4_spec`) design inspiration for patch `0008`.
-- **Prebuilt weights & training repo:** [higa2515/Qwen3.8-27B-QSA-DFly2](https://huggingface.co/higa2515/Qwen3.8-27B-QSA-DFly2) (Apache-2.0), [kuraneko1/qsa-dfly2](https://github.com/kuraneko1/qsa-dfly2).
+- **Prebuilt GGUFs, Step 3100 checkpoint & training repo:** [higa2515/Qwen3.8-27B-QSA-DFly2-GGUF](https://huggingface.co/higa2515/Qwen3.8-27B-QSA-DFly2-GGUF), [higa2515/Qwen3.8-27B-QSA-DFly2](https://huggingface.co/higa2515/Qwen3.8-27B-QSA-DFly2) (Apache-2.0), [kuraneko1/qsa-dfly2](https://github.com/kuraneko1/qsa-dfly2).
