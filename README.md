@@ -1,3 +1,5 @@
+[DFly2 Paper](https://arxiv.org/abs/2611.34776) | [QSA Paper](https://arxiv.org/abs/2608.30320) | [GGUF Sidecars](https://huggingface.co/higa2515/Qwen3.8-27B-QSA-DFly2-GGUF) | [BF16 Checkpoint](https://huggingface.co/higa2515/Qwen3.8-27B-QSA-DFly2) | [QSA Full GGUFs](https://huggingface.co/higa2515/Qwen3.8-27B-QSA-GGUF) | [Training Code](https://github.com/kuraneko1/qsa-dfly2) | [Verification Log](VERIFICATION.md) | [X](https://x.com/_ryu15_)
+
 # llama.cpp QSA & DFly2 Sidecar Patches
 
 [![llama.cpp](https://img.shields.io/badge/llama.cpp-b13004%20(a105b1924)-1f6feb)](https://github.com/ggml-org/llama.cpp)
@@ -103,6 +105,8 @@ The sidecar format, load-time validation, computation details, and limitations a
 Full logs and tables are in [VERIFICATION.md](VERIFICATION.md).
 
 ### Speed Highlights (Tesla V100-PCIE-32GB GPU 0, `Q4_K_M`)
+
+![Qwen3.8-27B QSA v2 + DFly2 / MTP benchmarks on V100 32GB](assets/dfly2-benchmarks.png)
 
 | Workload | QSA Baseline | QSA + DFly2 (`Q4_K_M`) | QSA + MTP (`n_max=3`) |
 |---|---:|---:|---:|

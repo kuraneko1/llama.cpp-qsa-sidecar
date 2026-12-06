@@ -156,3 +156,17 @@ Converted from `dfly2-p6c-angelspec-v2` step 3100 (`best_tau = 3.99`) via `conve
   - `27k DFly2 n_max=3` (`-ctk q8_0 -ctv q8_0`): **`44.03 t/s` (1.33×)** (`52.90 ms/rnd`, `-2.95 ms/rnd`, `110/162 = 67.9%`, needle `AURORA-9421` **PASS**), up from `42.75 t/s` (`55.85 ms/rnd`).
   - `27k DFly2 n_max=6` (`-ctk q8_0 -ctv q8_0`): **`41.21 t/s`** (`59.43 ms/rnd`, `114/191`, `tau = 2.46`, needle **PASS**).
 - **Clean `git am`**: all 9 patches (`0001`–`0009`) apply cleanly to upstream `llama.cpp` `b13004` (`a105b1924`).
+
+## Patch `0010` — GPU Greedy Verify, QSA Union Gather, 10-Slot Graph Arenas & DFly2 Corr Fusion
+
+Verified on Tesla V100-PCIE-32GB GPU 0 (`base-exact.gguf` + `qsa-indexer-v2.gguf` + `dfly2-p6c-Q4_K_M.gguf`, `-ngl 99 -np 1 -fa 1`, greedy, universal `ggml` ops only):
+
+| Workload | Patch `0009` | Patch `0010` | Delta | Notes |
+|---|---:|---:|---:|---|
+| 8k DFly2 `n_max=3` avg (`math / code / ja`) | 53.47 t/s | **55.63 t/s** (`64.04 / 56.62 / 46.22`) | **+2.16 t/s** | `43.4 ms/rnd`, `0 / 0` graph reallocs |
+| 8k DFly2 `n_max=6` avg (`math / code / ja`) | 49.31 t/s | **51.12 t/s** (`57.33 / 51.75 / 44.29`) | **+1.81 t/s** | `49.1 ms/rnd` |
+| 27.4k DFly2 `n_max=3` (`-c 40960 -ctk/-ctv q8_0`) | 44.03 t/s | **44.98 t/s** (`53.08 ms/rnd`, `tau=2.40`) | **+0.95 t/s** | Needle `AURORA-9421` PASS |
+| 27.4k DFly2 `n_max=6` (`-c 40960 -ctk/-ctv q8_0`) | 41.21 t/s | **47.54 t/s** (`63.77 ms/rnd`, `tau=3.05`) | **+6.33 t/s** | Needle `AURORA-9421` PASS (`n_max=6 > n_max=3`) |
+| 27.4k MTP `n_max=3` (`-c 40960 -ctk/-ctv q8_0`) | 52.02 t/s | **54.79 t/s** (`55.34 ms/rnd`, `tau=3.05`) | **+2.77 t/s** | Needle `AURORA-9421` PASS |
+
+- Clean `git am` of all 10 patches (`0001`–`0010`, `42 files changed, +4237 / -375`) verified on fresh `b13004` (`a105b1924`).
