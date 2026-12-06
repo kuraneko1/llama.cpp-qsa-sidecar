@@ -1,6 +1,6 @@
 # llama.cpp-qsa-sidecar
 
-> **Research Preview** — Clean patch series (`0001`–`0010`) on upstream `llama.cpp` (`b13004`, `a105b1924`) adding **Qwen Sparse Attention (QSA)** ([arXiv:2608.30320](https://arxiv.org/abs/2608.30320)) and **DFly2** ([arXiv:2611.34776](https://arxiv.org/abs/2611.34776)) sidecar speculative decoding using **strictly universal `ggml` ops** (zero GPU-specific CUDA kernels).
+> **Research Preview** — Clean patch series (`0001`–`0011`) on upstream `llama.cpp` (`b13004`, `a105b1924`) adding **Qwen Sparse Attention (QSA)** ([arXiv:2608.30320](https://arxiv.org/abs/2608.30320)) and **DFly2** ([arXiv:2611.34776](https://arxiv.org/abs/2611.34776)) sidecar speculative decoding using **strictly universal `ggml` ops** (zero GPU-specific CUDA kernels).
 > **Honest status:** On a single V100 32GB, DFly2 delivers **1.35×–1.47×** over QSA baseline, while Qwen3.8's built-in **MTP** (`blk.64`) remains faster today (**1.64×–1.65×**, zero extra weights).
 > **Why this repo exists:** It independently verifies that the DFly2 paper's **zero draft KV cache**, **zero draft prefill**, and **target KV + QSA Top-K sharing** work end-to-end in `llama.cpp`, providing a clean research baseline.
 
@@ -8,7 +8,7 @@
 - **BF16 Step 3100 checkpoint:** [`higa2515/Qwen3.8-27B-QSA-DFly2`](https://huggingface.co/higa2515/Qwen3.8-27B-QSA-DFly2)
 - **Base QSA GGUF:** [`higa2515/Qwen3.8-27B-QSA-GGUF`](https://huggingface.co/higa2515/Qwen3.8-27B-QSA-GGUF) · **Training code:** [`kuraneko1/qsa-dfly2`](https://github.com/kuraneko1/qsa-dfly2)
 
-## Patch Series (`0001`–`0010`, `b13004` / `a105b1924`)
+## Patch Series (`0001`–`0011`, `b13004` / `a105b1924`)
 
 | Patch | Summary |
 |---|---|
@@ -17,6 +17,7 @@
 | `0006`–`0007` | DFly2 sidecar drafter (`IntraBlockCorrection`, target KV + QSA Top-K sharing) & MTP `kv_rows` fix |
 | `0008`–`0009` | Online adaptive speculative controller, EOG guard, Hadamard Q/O rotation & F16 KV cast hoisting |
 | `0010` | Universal `ggml` optimizations: GPU greedy `ggml_argmax` verify, static QSA Top-K union gather (`T=2..8`, `3,072`/`3,584` cells), 10-slot `gf_res_prev` bucketed by `n_tokens`, vertical `IntraBlockCorrection` fusion + `ggml_swiglu_split` |
+| `0011` | MTP KV-only catch-up (`n_outputs==0`), MTP draft & verify pure-greedy single `ggml_argmax`, `is_synced` guard, `fused_kv_rows_batch` probe for Turing+/Vulkan/Metal, DFly2 `n_total` 256-align |
 
 ## Apply & Build
 
@@ -35,11 +36,11 @@ cmake --build build --target llama-server llama-cli llama-bench llama-quantize -
 ## Run
 
 ```bash
-# QSA + DFly2 (zero draft KV, zero draft prefill; --draft-max 6 recommended at >=24k)
-./build/bin/llama-server -m base-exact.gguf   --qsa-indexer qsa-indexer-v2.gguf   --dfly2-sidecar dfly2-p6c-Q4_K_M.gguf   --draft-max 3 -c 40960 -ctk q8_0 -ctv q8_0 -ngl 99 -np 1 -fa 1
+# QSA + DFly2 (zero draft KV, zero draft prefill; --spec-draft-n-max 6 recommended at >=24k)
+./build/bin/llama-server -m base-exact.gguf   --qsa-indexer qsa-indexer-v2.gguf   --dfly2-sidecar dfly2-p6c-Q4_K_M.gguf   --spec-type draft-mtp --spec-draft-n-max 3 -c 40960 -ctk q8_0 -ctv q8_0 -ngl 99 -np 1 -fa 1
 
 # QSA + Built-in MTP (fastest today, zero extra weights)
-./build/bin/llama-server -m base-exact.gguf   --qsa-indexer qsa-indexer-v2.gguf   --draft-max 3 -c 40960 -ctk q8_0 -ctv q8_0 -ngl 99 -np 1 -fa 1
+./build/bin/llama-server -m base-exact.gguf   --qsa-indexer qsa-indexer-v2.gguf   --spec-type draft-mtp --spec-draft-n-max 3 -c 40960 -ctk q8_0 -ctv q8_0 -ngl 99 -np 1 -fa 1
 ```
 
 ### Runtime Environment Variables (Patch `0010`)
