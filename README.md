@@ -1,6 +1,6 @@
 # llama.cpp-qsa-sidecar
 
-> **Research Preview** — Clean patch series (`0001`–`0014`) on upstream `llama.cpp` (`b13004`, `a105b1924`) adding **Qwen Sparse Attention (QSA)** ([arXiv:2608.30320](https://arxiv.org/abs/2608.30320)) and **DFly2** ([arXiv:2611.34776](https://arxiv.org/abs/2611.34776)) sidecar speculative decoding using **strictly universal `ggml` ops** (zero GPU-specific CUDA kernels).
+> **Research Preview** — Clean patch series (`0001`–`0015`) on upstream `llama.cpp` (`b13004`, `a105b1924`) adding **Qwen Sparse Attention (QSA)** ([arXiv:2608.30320](https://arxiv.org/abs/2608.30320)) and **DFly2** ([arXiv:2611.34776](https://arxiv.org/abs/2611.34776)) sidecar speculative decoding using **strictly universal `ggml` ops** (zero GPU-specific CUDA kernels).
 > **Honest status:** On a single V100 32GB, DFly2 delivers **1.35×–1.47×** over QSA baseline, while Qwen3.8's built-in **MTP** (`blk.64`) remains faster today (**1.64×–1.65×**, zero extra weights).
 > **Why this repo exists:** It independently verifies that the DFly2 paper's **zero draft KV cache**, **zero draft prefill**, and **target KV + QSA Top-K sharing** work end-to-end in `llama.cpp`, providing a clean research baseline.
 
@@ -8,7 +8,7 @@
 - **BF16 Step 3100 checkpoint:** [`higa2515/Qwen3.8-27B-QSA-DFly2`](https://huggingface.co/higa2515/Qwen3.8-27B-QSA-DFly2)
 - **Base QSA GGUF:** [`higa2515/Qwen3.8-27B-QSA-GGUF`](https://huggingface.co/higa2515/Qwen3.8-27B-QSA-GGUF) · **Training code:** [`kuraneko1/qsa-dfly2`](https://github.com/kuraneko1/qsa-dfly2)
 
-## Patch Series (`0001`–`0014`, `b13004` / `a105b1924`)
+## Patch Series (`0001`–`0015`, `b13004` / `a105b1924`)
 
 | Patch | Summary |
 |---|---|
@@ -18,7 +18,7 @@
 | `0008`–`0009` | Online adaptive speculative controller, EOG guard, Hadamard Q/O rotation & F16 KV cast hoisting |
 | `0010` | Universal `ggml` optimizations: GPU greedy `ggml_argmax` verify, static QSA Top-K union gather (`T=2..8`, `3,072`/`3,584` cells), 10-slot `gf_res_prev` bucketed by `n_tokens`, vertical `IntraBlockCorrection` fusion + `ggml_swiglu_split` |
 | `0011` | MTP KV-only catch-up (`n_outputs==0`), MTP draft & verify pure-greedy single `ggml_argmax`, `is_synced` guard, `fused_kv_rows_batch` probe for Turing+/Vulkan/Metal, DFly2 `n_total` 256-align |
-| `0012`–`0014` | QSA F32 `pool_mask`/2-tree sum & `Q8_0`/`F16` indexer support (`qsa-indexer-v2-q8_0.gguf`, 55.7 MB), Qwen35 48L `ggml_swiglu_split` & `build_rs` empty-node guard, DFly2 load-time QKV (de-interleaved Q/Gate) + FFN Gate+Up + `corr_kv_blk` fusion & direct F16 mask |
+| `0012`–`0015` | QSA F32 `pool_mask`/2-tree sum & `Q8_0`/`F16` indexer (`qsa-indexer-v2-q8_0.gguf`, 55.7 MB), Qwen35 48L `ggml_swiglu_split` & `build_rs` guard, DFly2 load-time QKV/FFN/`corr_kv` fusion, per-slot small-batch `ggml_backend_sched` reuse & `n_kv` shrink hysteresis |
 
 ## Apply & Build
 
@@ -67,16 +67,16 @@ cmake --build build --target llama-server llama-cli llama-bench llama-quantize -
 
 \*MTP, DFlash/DFlash2, DSpark, and EAGLE-3 condition on **target hidden states** (DFlash/DFlash2 project target hidden states into draft K/V), whereas DFly2 directly reads the **target's cached K/V tensors** (`[47, 51, 55, 59, 63]`) and QSA sparse Top-K indices without allocating its own KV cache.
 
-## Benchmarks (V100 32GB, Patch `0014` + `qsa-indexer-v2-q8_0.gguf`)
+## Benchmarks (V100 32GB, Patch `0015` + `qsa-indexer-v2-q8_0.gguf`)
 
 Tested on `base-exact.gguf` + `qsa-indexer-v2-q8_0.gguf` (55.7 MB) + `dfly2-p6c-Q4_K_M.gguf` (`-ngl 99 -np 1 -fa 1`, greedy):
 
 | Configuration | Short 8k Avg (`math / code / ja`) | Short Speedup | Long 27.4k (`-c 40960`, `q8_0` KV) | Long Speedup | Needle `AURORA-9421` |
 |---|---:|---:|---:|---:|:---:|
 | QSA baseline | 37.83 t/s (`37.85 / 37.79 / 37.85`) | 1.00× | 33.22 t/s | 1.00× | PASS |
-| QSA + DFly2 `n_max=3` | **56.57 t/s** (`65.17 / 57.75 / 46.79`) | **1.50×** | **48.82 t/s** (`tau=2.56`) | **1.47×** | PASS |
+| QSA + DFly2 `n_max=3` | **57.47 t/s** (`65.72 / 58.81 / 47.87`) | **1.52×** | **47.93 t/s** (`51.76 ms/rnd`) | **1.44×** | PASS |
 | QSA + DFly2 `n_max=6` | 51.12 t/s (`57.33 / 51.75 / 44.29`) | 1.35× | 47.54 t/s (`tau=3.05`) | 1.43× | PASS |
-| **QSA + Built-in MTP `n_max=3`** | **64.30 t/s** (`71.07 / 64.71 / 57.11`) | **1.70×** | **54.28 t/s** (`54.14 ms/rnd`) | **1.63×** | PASS |
+| **QSA + Built-in MTP `n_max=3`** | **63.68 t/s** (`71.42 / 64.93 / 54.68`, `44.87 ms/rnd`) | **1.69×** | **58.63 t/s** (`54.30 ms/rnd`, `tau=3.20`) | **1.76×** | PASS |
 
 Single-token QSA vs dense: `34.52` vs `33.04 t/s` (`+4.5%`) at 32k, `33.56` vs `27.36 t/s` (`+22.7%`) at 64k, `9/9 (100%)` needle recall across 32k/64k/120k. Full verification logs live in [`VERIFICATION.md`](VERIFICATION.md).
 
