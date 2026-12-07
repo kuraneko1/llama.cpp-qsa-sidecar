@@ -170,3 +170,40 @@ Verified on Tesla V100-PCIE-32GB GPU 0 (`base-exact.gguf` + `qsa-indexer-v2.gguf
 | 27.4k MTP `n_max=3` (`-c 40960 -ctk/-ctv q8_0`) | 52.02 t/s | **54.79 t/s** (`55.34 ms/rnd`, `tau=3.05`) | **+2.77 t/s** | Needle `AURORA-9421` PASS |
 
 - Clean `git am` of all 10 patches (`0001`–`0010`, `42 files changed, +4237 / -375`) verified on fresh `b13004` (`a105b1924`).
+
+## Patches `0011`–`0017` — Universal `ggml` Optimization Series, Ablations & DFly2 Logit Lens
+
+Verified on Tesla V100-PCIE-32GB GPU 0 (`base-exact.gguf` + `qsa-indexer-v2-q8_0.gguf` [55.7 MB] + `dfly2-p6c-Q4_K_M.gguf`, `-ngl 99 -np 1 -fa 1`, greedy, strictly universal `ggml` ops / backend-agnostic C++):
+
+### Final V100 32GB Benchmarks (Patch `0010` → Patch `0017`)
+
+| Workload | Patch `0010` | Patch `0014` | Patch `0016`/`0017` | Notes |
+|---|---:|---:|---:|---|
+| 8k DFly2 `n_max=3` avg (`math / code / ja`) | 55.63 t/s | 56.57 t/s | **57.49 t/s** (`65.70 / 58.91 / 47.86`) | `code 58.91 t/s` (`42.44 ms/rnd`) |
+| 8k DFly2 `n_max=6` avg (`math / code / ja`) | 51.12 t/s | 50.09 t/s | **52.14 t/s** (`62.83 / 47.32 / 46.26`) | `math 62.83 t/s` (`47.19 ms/rnd`) |
+| 8k DMTP `n_max=3` (`LLAMA_DFLY2_DMTP=1`) | — | — | **57.96 t/s** (`66.62 / 57.97 / 49.29`) | Opt-in MTP slot 1 + DFly2 slots 2..3 |
+| 8k MTP `n_max=3` (`math / code / ja`) | 62.04 t/s | 64.30 t/s | **63.68 t/s** (`71.42 / 64.93 / 54.68`) | `44.87 ms/rnd` avg |
+| 27.4k DFly2 `n_max=3` (`-c 40960 -ctk/-ctv q8_0`) | 44.98 t/s (`53.08 ms`) | 48.82 t/s (`52.17 ms`) | **48.60 t/s** (`51.71 ms/rnd`, `tau=2.53`) | Needle `AURORA-9421` PASS |
+| 27.4k DFly2 `n_max=6` (`-c 40960 -ctk/-ctv q8_0`) | 47.54 t/s (`63.77 ms`) | 45.09 t/s (`61.39 ms`) | **45.40 t/s** (`60.11 ms/rnd`, `tau=2.74`) | Needle `AURORA-9421` PASS |
+| 27.4k DMTP `n_max=3` (`LLAMA_DFLY2_DMTP=1`) | — | — | **46.76 t/s** (`53.74 ms/rnd`, `tau=2.53`) | Needle `AURORA-9421` PASS |
+| 27.4k MTP `n_max=3` (`-c 40960 -ctk/-ctv q8_0`) | 54.79 t/s (`55.34 ms`) | 54.28 t/s (`54.14 ms`) | **58.63 t/s** (`54.30 ms/rnd`, `tau=3.20`) | Needle `AURORA-9421` PASS |
+
+### DFly2 Quantization & QSA Sparsity Ablation (8k `n_max=3`, `LLAMA_SPEC_ADAPTIVE=0`)
+
+| Condition | `code` (`tau` / `t/s`) | `math` (`tau` / `t/s`) | `ja` (`tau` / `t/s`) | Finding |
+|---|---:|---:|---:|---|
+| `Q4_K_M` + QSA | `2.49` / `55.56` | `2.94` / `66.32` | `1.91` / `43.11` | Baseline |
+| `Q8_0` + QSA | `2.53` / `56.37` | `3.01` / `67.66` | `1.90` / `42.56` | `Q4_K_M` quant loss only `-0.04` on `code` |
+| `BF16` + QSA | `2.53` / `50.92` | `3.01` / `60.98` | `1.90` / `38.40` | Identical `tau` to `Q8_0` |
+| `BF16` + Dense (no QSA) | `2.56` / `53.48` | `3.05` / `64.37` | `1.90` / `40.11` | QSA sparsity loss only `-0.03` on `code` |
+
+### DFly2 Layer-by-Layer Logit Lens (`Q8_0` + QSA, `n_max=6`, Code Top-1 Match vs Target Greedy)
+
+| Slot | `N` | `L0(47)` | `L1(51)` | `L2(55)` | `L3(59)` | `L4(63)` pre | `CorrSwiGLU` | `FinalPost` | `L4→Final` Fix / Brk |
+|:---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `s1` | 105 | `15.2%` | `20.0%` | `25.7%` | `25.7%` | `52.4%` | `58.1%` | `60.0%` | `10.5%` / `2.9%` |
+| `s2` | 63 | `3.2%` | `11.1%` | `17.5%` | `20.6%` | `25.4%` | `50.8%` | `55.6%` | `33.3%` / `3.2%` |
+| `s3` | 35 | `8.6%` | `20.0%` | `22.9%` | `22.9%` | `31.4%` | `57.1%` | `60.0%` | `28.6%` / `0.0%` |
+| `s4` | 21 | `14.3%` | `14.3%` | `9.5%` | `23.8%` | `23.8%` | `57.1%` | `52.4%` | `33.3%` / `4.8%` |
+
+- Clean `git am` of all 17 patches (`0001`–`0017`) verified on fresh upstream `llama.cpp` `b13004` (`a105b1924`).
