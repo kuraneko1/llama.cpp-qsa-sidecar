@@ -1,0 +1,156 @@
+From 0f6981f03511faae228d493b49a205353cc00756 Mon Sep 17 00:00:00 2001
+From: kuraneko1 <98832587+kuraneko1@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 11:55:15 +0900
+Subject: [PATCH 19/19] qsa/dfly2/spec: multi-seq union guard, qsa_sel_host DMA
+ sync, build_rs/kv-cache null guards, portable DMTP ctx
+
+---
+ common/common.cpp      |  3 ++-
+ common/speculative.cpp | 14 +++++++++++---
+ src/llama-context.cpp  | 12 +++++++++++-
+ src/llama-graph.cpp    |  3 ++-
+ src/llama-kv-cache.cpp |  2 +-
+ src/models/qsa.cpp     |  2 +-
+ 6 files changed, 28 insertions(+), 8 deletions(-)
+
+diff --git a/common/common.cpp b/common/common.cpp
+index d1511b742..1d3940f3e 100644
+--- a/common/common.cpp
++++ b/common/common.cpp
+@@ -1731,8 +1731,9 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
+     mparams.progress_callback_user_data = params.load_progress_callback_user_data;
+     mparams.no_alloc                    = params.no_alloc;
+     const char * env_dmtp = std::getenv("LLAMA_DFLY2_DMTP");
++    const bool has_dfly2  = std::find(params.speculative.types.begin(), params.speculative.types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_DFLY2) != params.speculative.types.end();
+     mparams.load_mtp                    = params.load_mtp
+-            || (env_dmtp && std::atoi(env_dmtp) != 0)
++            || (has_dfly2 && env_dmtp && std::atoi(env_dmtp) != 0)
+             || std::find(params.speculative.types.begin(), params.speculative.types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
+ 
+     return mparams;
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index b97ef9d18..bc7bfb544 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -3258,7 +3258,8 @@ struct common_speculative_impl_draft_dfly2 final : public common_speculative_imp
+             mtp_cparams.n_ubatch              = llama_n_ubatch(ctx_tgt);
+             mtp_cparams.n_seq_max             = n_seq;
+             mtp_cparams.n_rs_seq              = 0;
+-            mtp_cparams.flash_attn_type       = LLAMA_FLASH_ATTN_TYPE_ENABLED;
++            mtp_cparams.flash_attn_type       = LLAMA_FLASH_ATTN_TYPE_AUTO;
++            mtp_cparams.kv_unified            = (n_seq > 1);
+             mtp_cparams.type_k                = GGML_TYPE_Q8_0;
+             mtp_cparams.type_v                = GGML_TYPE_Q8_0;
+             mtp_cparams.n_threads             = llama_n_threads(ctx_tgt);
+@@ -3310,7 +3311,7 @@ struct common_speculative_impl_draft_dfly2 final : public common_speculative_imp
+                     llama_memory_seq_rm(llama_get_memory(ctx_mtp.get()), sid, min_pos[sid], -1);
+                 }
+             }
+-            mtp_impl->process(batch_in);
++            if (!mtp_impl->process(batch_in)) { return false; }
+         }
+         const int32_t n_tokens = batch_in.size();
+         if (n_tokens <= 0) {
+@@ -3389,12 +3390,19 @@ struct common_speculative_impl_draft_dfly2 final : public common_speculative_imp
+         std::vector<llama_tokens> mtp_res(n_seq);
+         if (mtp_impl) {
+             common_speculative_draft_params_vec mtp_dp = dparams;
++            bool any_dmtp = false;
+             for (llama_seq_id s = 0; s < (llama_seq_id) n_seq; ++s) {
++                const int32_t lim = dparams[s].n_max >= 0 ? std::min(dparams[s].n_max, params.n_max) : params.n_max;
++                const int32_t nd  = std::min(lim, gamma);
++                mtp_dp[s].drafting = dparams[s].drafting && nd >= 2 && nd >= params.n_min;
+                 mtp_dp[s].result   = &mtp_res[s];
+                 mtp_dp[s].result_q = nullptr;
+                 mtp_dp[s].n_max    = 1;
++                any_dmtp = any_dmtp || mtp_dp[s].drafting;
++            }
++            if (any_dmtp) {
++                mtp_impl->draft(mtp_dp);
+             }
+-            mtp_impl->draft(mtp_dp);
+         }
+ 
+         const llama_vocab * vocab_tgt = llama_model_get_vocab(llama_get_model(params.ctx_tgt));
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 9efd64f74..118855ec5 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -974,6 +974,9 @@ void llama_context::synchronize() {
+     }
+ 
+     ggml_backend_sched_synchronize(sched.get());
++    if (active_sched() != sched.get()) {
++        ggml_backend_sched_synchronize(active_sched());
++    }
+     is_synced = true;
+ 
+     // FIXME: if multiple single tokens are evaluated without a synchronization,
+@@ -2907,7 +2910,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+             ggml_backend_t backend_sel = ggml_backend_sched_get_tensor_backend(active_sched(), t_sel);
+             GGML_ASSERT(backend_sel != nullptr);
+             if (n_rows <= 64) {
+-                qsa_sel_host[il].resize((size_t) n_sel * (size_t) n_rows);
++                const size_t need = (size_t) n_sel * (size_t) n_rows;
++                if (qsa_sel_host[il].capacity() < need) {
++                    ggml_backend_synchronize(backend_sel);
++                }
++                qsa_sel_host[il].resize(need);
+                 qsa_sel_n_sel[il]      = n_sel;
+                 qsa_sel_n_rows[il]     = n_rows;
+                 qsa_sel_row_offset[il] = (int32_t) n_tokens_prev;
+@@ -2915,6 +2922,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+                         (size_t) n_sel * (size_t) n_rows * sizeof(int32_t));
+             } else {
+                 // Large prefill ubatch: only copy the last row (the only position drafted from after prefill)
++                if (qsa_sel_host[il].capacity() < (size_t) n_sel) {
++                    ggml_backend_synchronize(backend_sel);
++                }
+                 qsa_sel_host[il].resize((size_t) n_sel);
+                 qsa_sel_n_sel[il]      = n_sel;
+                 qsa_sel_n_rows[il]     = 1;
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index afab1cadf..48ab0bb39 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -4225,9 +4225,10 @@ ggml_tensor * llm_graph_context::build_rs(
+     if (get_state_rows) {
+         output_states = get_state_rows(ctx0, states, state_copy_main);
+     } else if (!from_cache) {
++        GGML_ASSERT(states_all != nullptr);
+         output_states = ggml_view_2d(ctx0, states_all, state_size, n_seqs, states_all->nb[1], 0);
+     } else {
+-        if (!in_place && n_seqs > 0) {
++        if (!in_place && n_seqs > 0 && states_all != nullptr) {
+             ggml_build_forward_expand(gf, ggml_cpy(ctx0,
+                     ggml_view_2d(ctx0, states_all, state_size, n_seqs, states_all->nb[1], 0),
+                     ggml_view_2d(ctx0, states,     state_size, n_seqs, states->nb[1],     rs_head*states->nb[1])));
+diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
+index 26c732b7a..d75a18334 100644
+--- a/src/llama-kv-cache.cpp
++++ b/src/llama-kv-cache.cpp
+@@ -1336,7 +1336,7 @@ uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo) const {
+         result   = std::max(std::min(cells.size(), std::max(n_pad, GGML_PAD(cells.used_max_p1(), n_pad))), result);
+     }
+ 
+-    if (n_kv_prev > result && n_kv_prev - result <= n_pad && n_kv_prev <= min_size) {
++    if (sinfo.n_stream() > 0 && result > 0 && n_kv_prev > result && n_kv_prev - result <= n_pad && n_kv_prev <= min_size) {
+         result = n_kv_prev;
+     } else {
+         n_kv_prev = result;
+diff --git a/src/models/qsa.cpp b/src/models/qsa.cpp
+index acbc714ed..91254af45 100644
+--- a/src/models/qsa.cpp
++++ b/src/models/qsa.cpp
+@@ -408,7 +408,7 @@ ggml_tensor * llm_build_qsa_base::build_qsa_sel(
+             const char * env = std::getenv("LLAMA_QSA_UNION_VERIFY");
+             return !env || std::atoi(env) != 0;
+         }();
+-        const uint32_t n_stream_chk = cparams.kv_unified ? 1u : ubatch.n_seqs_unq;
++        const uint32_t n_stream_chk = ubatch.n_seqs_unq;
+         if (!union_enabled
+                 || !hparams.indexer_kpool_own_block
+                 || !cparams.flash_attn
+-- 
+2.43.0
+

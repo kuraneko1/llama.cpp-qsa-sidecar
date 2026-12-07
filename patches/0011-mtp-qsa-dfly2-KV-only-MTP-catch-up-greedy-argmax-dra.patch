@@ -1,7 +1,7 @@
 From 5d76118430c5871533cbdf14f494638aa49506da Mon Sep 17 00:00:00 2001
 From: kuraneko1 <98832587+kuraneko1@users.noreply.github.com>
 Date: Mon, 7 Dec 2026 08:24:07 +0900
-Subject: [PATCH 11/18] mtp/qsa/dfly2: KV-only MTP catch-up, greedy argmax
+Subject: [PATCH 11/19] mtp/qsa/dfly2: KV-only MTP catch-up, greedy argmax
  draft/verify, is_synced, fused_kv_rows_batch
 
 ---

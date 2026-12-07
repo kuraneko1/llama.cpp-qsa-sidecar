@@ -1,6 +1,6 @@
 # llama.cpp-qsa-sidecar
 
-> **Research Preview** — Clean patch series (`0001`–`0018`) on upstream `llama.cpp` (`b13004`, `a105b1924`) adding **Qwen Sparse Attention (QSA)** ([arXiv:2608.30320](https://arxiv.org/abs/2608.30320)) and **DFly2** ([arXiv:2611.34776](https://arxiv.org/abs/2611.34776)) sidecar speculative decoding using **strictly universal `ggml` ops** (zero GPU-specific CUDA kernels).
+> **Research Preview** — Clean patch series (`0001`–`0019`) on upstream `llama.cpp` (`b13004`, `a105b1924`) adding **Qwen Sparse Attention (QSA)** ([arXiv:2608.30320](https://arxiv.org/abs/2608.30320)) and **DFly2** ([arXiv:2611.34776](https://arxiv.org/abs/2611.34776)) sidecar speculative decoding using **strictly universal `ggml` ops** (zero GPU-specific CUDA kernels).
 > **Honest status:** On a single V100 32GB, DFly2 delivers **1.46×–1.52×** over QSA baseline (`57.49 t/s` 8k avg, `48.60 t/s` 27.4k), while Qwen3.8's built-in **MTP** (`blk.64`) remains faster today (**1.68×–1.76×**, zero extra weights).
 > **Why this repo exists:** It independently verifies that the DFly2 paper's **zero draft KV cache**, **zero draft prefill**, and **target KV + QSA Top-K sharing** work end-to-end in `llama.cpp`, providing a clean research baseline.
 
@@ -8,7 +8,7 @@
 - **BF16 Step 3100 checkpoint:** [`higa2515/Qwen3.8-27B-QSA-DFly2`](https://huggingface.co/higa2515/Qwen3.8-27B-QSA-DFly2)
 - **Base Model (upstream):** [`Qwen/Qwen3.8-27B`](https://huggingface.co/Qwen/Qwen3.8-27B) (Apache-2.0) · **Merged QSA GGUF:** [`higa2515/Qwen3.8-27B-QSA-GGUF`](https://huggingface.co/higa2515/Qwen3.8-27B-QSA-GGUF) · **Training code:** [`kuraneko1/qsa-dfly2`](https://github.com/kuraneko1/qsa-dfly2)
 
-## Patch Series (`0001`–`0018`, `b13004` / `a105b1924`)
+## Patch Series (`0001`–`0019`, `b13004` / `a105b1924`)
 
 | Patch | Summary |
 |---|---|
@@ -19,7 +19,7 @@
 | `0010` | Universal `ggml` optimizations: GPU greedy `ggml_argmax` verify, static QSA Top-K union gather (`T=2..8`, `3,072`/`3,584` cells), 10-slot `gf_res_prev` bucketed by `n_tokens`, vertical `IntraBlockCorrection` fusion + `ggml_swiglu_split` |
 | `0011` | MTP KV-only catch-up (`n_outputs==0`), MTP draft & verify pure-greedy single `ggml_argmax`, `is_synced` guard, `fused_kv_rows_batch` probe for Turing+/Vulkan/Metal, DFly2 `n_total` 256-align |
 | `0012`–`0014` | QSA F32 `pool_mask`/2-tree sum & `Q8_0`/`F16` indexer (`qsa-indexer-v2-q8_0.gguf`, 55.7 MB), Qwen35 48L `ggml_swiglu_split` & `build_rs` guard, DFly2 load-time QKV (de-interleaved Q/Gate) + FFN Gate+Up + `corr_kv_blk` fusion & direct F16 mask |
-| `0015`–`0018` | Per-slot small-batch `ggml_backend_sched` reuse & `n_kv` shrink hysteresis, smooth 2-regime `T<=4`/`T>=5` cost controller & global prefix selection, opt-in DMTP hybrid (`LLAMA_DFLY2_DMTP=1`) |
+| `0015`–`0019` | Per-slot small-batch `ggml_backend_sched` reuse & `n_kv` shrink hysteresis, smooth 2-regime `T<=4`/`T>=5` cost controller & global prefix selection, opt-in DMTP hybrid (`LLAMA_DFLY2_DMTP=1`) |
 
 ## Apply & Build
 
@@ -52,7 +52,7 @@ cmake --build build --target llama-server llama-cli llama-bench llama-quantize -
   --spec-type draft-mtp --spec-draft-n-max 3 \
   -c 40960 -ctk q8_0 -ctv q8_0 -ngl 99 -np 1 -fa 1
 
-# 3) Opt-in DMTP hybrid (MTP slot 1 + DFly2 slots 2..N; Patch 0017)
+# 3) Opt-in DMTP hybrid (MTP slot 1 + DFly2 slots 2..N; Patches 0017–0019)
 LLAMA_DFLY2_DMTP=1 ./build/bin/llama-server -m Qwen3.8-27B-Q4_K_M.gguf \
   --qsa-indexer qsa-indexer-v2-q8_0.gguf \
   --spec-type draft-dfly2 -md dfly2-p6c-Q4_K_M.gguf -ngld 99 \
@@ -68,7 +68,7 @@ LLAMA_DFLY2_DMTP=1 ./build/bin/llama-server -m Qwen3.8-27B-Q4_K_M.gguf \
 | `LLAMA_QSA_UNION_K` | `3072` / `3584` | Override union cell budget (`3072` for `T<=4`, `3584` for `T=5..8`) |
 | `LLAMA_SPEC_ADAPTIVE` | `1` | Online smooth 2-regime (`T<=4`/`T>=5`) global prefix controller for DFly2 (`0` to disable) |
 | `LLAMA_SPEC_ADAPTIVE_MTP` | `0` | Opt-in online adaptive draft length for built-in MTP |
-| `LLAMA_DFLY2_DMTP` | `0` | Opt-in DMTP hybrid: built-in MTP predicts slot 1, DFly2 predicts slots `2..N` (Patches `0017`–`0018`) |
+| `LLAMA_DFLY2_DMTP` | `0` | Opt-in DMTP hybrid: built-in MTP predicts slot 1, DFly2 predicts slots `2..N` (Patches `0017`–`0019`) |
 | `LLAMA_DFLY2_HEAD_Q4K` | `0` | Opt-in load-time `Q4_K` requantization of the DFly2 LM head (`+~50s` startup) |
 
 ## Speculative Drafter Comparison
@@ -84,7 +84,7 @@ LLAMA_DFLY2_DMTP=1 ./build/bin/llama-server -m Qwen3.8-27B-Q4_K_M.gguf \
 
 \*MTP, DFlash/DFlash2, DSpark, and EAGLE-3 condition on **target hidden states** (DFlash/DFlash2 project target hidden states into draft K/V), whereas DFly2 directly reads the **target's cached K/V tensors** (`[47, 51, 55, 59, 63]`) and QSA sparse Top-K indices without allocating its own KV cache.
 
-## Benchmarks (V100 32GB, Patch `0018` + `qsa-indexer-v2-q8_0.gguf`)
+## Benchmarks (V100 32GB, Patch `0019` + `qsa-indexer-v2-q8_0.gguf`)
 
 Tested on `Qwen3.8-27B-Q4_K_M.gguf` + `qsa-indexer-v2-q8_0.gguf` (55.7 MB) + `dfly2-p6c-Q4_K_M.gguf` (`-ngl 99 -np 1 -fa 1`, greedy, zero GPU-specific CUDA kernels):
 
