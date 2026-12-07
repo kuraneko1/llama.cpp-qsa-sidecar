@@ -86,7 +86,7 @@ LLAMA_DFLY2_DMTP=1 ./build/bin/llama-server -m Qwen3.8-27B-Q4_K_M.gguf \
 
 ## Benchmarks (V100 32GB, Patch `0018` + `qsa-indexer-v2-q8_0.gguf`)
 
-Tested on `base-exact.gguf` + `qsa-indexer-v2-q8_0.gguf` (55.7 MB) + `dfly2-p6c-Q4_K_M.gguf` (`-ngl 99 -np 1 -fa 1`, greedy, zero GPU-specific CUDA kernels):
+Tested on `Qwen3.8-27B-Q4_K_M.gguf` + `qsa-indexer-v2-q8_0.gguf` (55.7 MB) + `dfly2-p6c-Q4_K_M.gguf` (`-ngl 99 -np 1 -fa 1`, greedy, zero GPU-specific CUDA kernels):
 
 | Configuration | Short 8k Avg (`math / code / ja`) | Short Speedup | Long 27.4k (`-c 40960`, `q8_0` KV) | Long Speedup | Needle `AURORA-9421` |
 |---|---:|---:|---:|---:|:---:|
