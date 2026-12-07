@@ -1,6 +1,6 @@
 # llama.cpp-qsa-sidecar
 
-> **Research Preview** — Clean patch series (`0001`–`0016`) on upstream `llama.cpp` (`b13004`, `a105b1924`) adding **Qwen Sparse Attention (QSA)** ([arXiv:2608.30320](https://arxiv.org/abs/2608.30320)) and **DFly2** ([arXiv:2611.34776](https://arxiv.org/abs/2611.34776)) sidecar speculative decoding using **strictly universal `ggml` ops** (zero GPU-specific CUDA kernels).
+> **Research Preview** — Clean patch series (`0001`–`0017`) on upstream `llama.cpp` (`b13004`, `a105b1924`) adding **Qwen Sparse Attention (QSA)** ([arXiv:2608.30320](https://arxiv.org/abs/2608.30320)) and **DFly2** ([arXiv:2611.34776](https://arxiv.org/abs/2611.34776)) sidecar speculative decoding using **strictly universal `ggml` ops** (zero GPU-specific CUDA kernels).
 > **Honest status:** On a single V100 32GB, DFly2 delivers **1.35×–1.47×** over QSA baseline, while Qwen3.8's built-in **MTP** (`blk.64`) remains faster today (**1.64×–1.65×**, zero extra weights).
 > **Why this repo exists:** It independently verifies that the DFly2 paper's **zero draft KV cache**, **zero draft prefill**, and **target KV + QSA Top-K sharing** work end-to-end in `llama.cpp`, providing a clean research baseline.
 
@@ -8,7 +8,7 @@
 - **BF16 Step 3100 checkpoint:** [`higa2515/Qwen3.8-27B-QSA-DFly2`](https://huggingface.co/higa2515/Qwen3.8-27B-QSA-DFly2)
 - **Base QSA GGUF:** [`higa2515/Qwen3.8-27B-QSA-GGUF`](https://huggingface.co/higa2515/Qwen3.8-27B-QSA-GGUF) · **Training code:** [`kuraneko1/qsa-dfly2`](https://github.com/kuraneko1/qsa-dfly2)
 
-## Patch Series (`0001`–`0016`, `b13004` / `a105b1924`)
+## Patch Series (`0001`–`0017`, `b13004` / `a105b1924`)
 
 | Patch | Summary |
 |---|---|
@@ -18,7 +18,7 @@
 | `0008`–`0009` | Online adaptive speculative controller, EOG guard, Hadamard Q/O rotation & F16 KV cast hoisting |
 | `0010` | Universal `ggml` optimizations: GPU greedy `ggml_argmax` verify, static QSA Top-K union gather (`T=2..8`, `3,072`/`3,584` cells), 10-slot `gf_res_prev` bucketed by `n_tokens`, vertical `IntraBlockCorrection` fusion + `ggml_swiglu_split` |
 | `0011` | MTP KV-only catch-up (`n_outputs==0`), MTP draft & verify pure-greedy single `ggml_argmax`, `is_synced` guard, `fused_kv_rows_batch` probe for Turing+/Vulkan/Metal, DFly2 `n_total` 256-align |
-| `0012`–`0016` | QSA F32 `pool_mask`/2-tree sum & `Q8_0`/`F16` indexer (`qsa-indexer-v2-q8_0.gguf`, 55.7 MB), Qwen35 48L `ggml_swiglu_split` & `build_rs` guard, DFly2 load-time QKV/FFN/`corr_kv` fusion, per-slot small-batch `ggml_backend_sched` reuse & `n_kv` shrink hysteresis, smooth 2-regime `T<=4`/`T>=5` cost controller & global prefix selection |
+| `0012`–`0017` | QSA F32 `pool_mask`/2-tree sum & `Q8_0`/`F16` indexer (`qsa-indexer-v2-q8_0.gguf`, 55.7 MB), Qwen35 48L `ggml_swiglu_split` & `build_rs` guard, DFly2 load-time QKV/FFN/`corr_kv` fusion, per-slot small-batch `ggml_backend_sched` reuse & `n_kv` shrink hysteresis, smooth 2-regime `T<=4`/`T>=5` cost controller & global prefix selection, opt-in DMTP hybrid (`LLAMA_DFLY2_DMTP=1`) |
 
 ## Apply & Build
 
