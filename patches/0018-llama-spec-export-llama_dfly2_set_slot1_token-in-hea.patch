@@ -1,16 +1,33 @@
-From 7042cd01447accc43581662e18b16971c3fddd04 Mon Sep 17 00:00:00 2001
+From cecf61b568c6f195b7f51c4d47929e0d7c4e791b Mon Sep 17 00:00:00 2001
 From: kuraneko1 <98832587+kuraneko1@users.noreply.github.com>
 Date: Mon, 7 Dec 2026 10:43:06 +0900
 Subject: [PATCH 18/18] llama/spec: export llama_dfly2_set_slot1_token in
  headers, Winsorize cost EMA, disable child DMTP cost_ctrl, min_size kv guard
 
 ---
+ common/common.cpp      |  5 ++++-
  common/speculative.cpp | 21 ++++++++++++++-------
  include/llama.h        |  6 ++++++
  src/llama-graph.h      |  1 +
  src/llama-kv-cache.cpp |  6 +++---
- 4 files changed, 24 insertions(+), 10 deletions(-)
+ 5 files changed, 28 insertions(+), 11 deletions(-)
 
+diff --git a/common/common.cpp b/common/common.cpp
+index 7b6d4e5e1..d1511b742 100644
+--- a/common/common.cpp
++++ b/common/common.cpp
+@@ -1730,7 +1730,10 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
+     mparams.progress_callback           = params.load_progress_callback;
+     mparams.progress_callback_user_data = params.load_progress_callback_user_data;
+     mparams.no_alloc                    = params.no_alloc;
+-    mparams.load_mtp                    = params.load_mtp || std::find(params.speculative.types.begin(), params.speculative.types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
++    const char * env_dmtp = std::getenv("LLAMA_DFLY2_DMTP");
++    mparams.load_mtp                    = params.load_mtp
++            || (env_dmtp && std::atoi(env_dmtp) != 0)
++            || std::find(params.speculative.types.begin(), params.speculative.types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
+ 
+     return mparams;
+ }
 diff --git a/common/speculative.cpp b/common/speculative.cpp
 index 0f5ef2e18..b97ef9d18 100644
 --- a/common/speculative.cpp

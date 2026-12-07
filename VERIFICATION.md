@@ -171,13 +171,13 @@ Verified on Tesla V100-PCIE-32GB GPU 0 (`base-exact.gguf` + `qsa-indexer-v2.gguf
 
 - Clean `git am` of all 10 patches (`0001`–`0010`, `42 files changed, +4237 / -375`) verified on fresh `b13004` (`a105b1924`).
 
-## Patches `0011`–`0017` — Universal `ggml` Optimization Series, Ablations & DFly2 Logit Lens
+## Patches `0011`–`0018` — Universal `ggml` Optimization Series, Ablations & DFly2 Logit Lens
 
 Verified on Tesla V100-PCIE-32GB GPU 0 (`base-exact.gguf` + `qsa-indexer-v2-q8_0.gguf` [55.7 MB] + `dfly2-p6c-Q4_K_M.gguf`, `-ngl 99 -np 1 -fa 1`, greedy, strictly universal `ggml` ops / backend-agnostic C++):
 
-### Final V100 32GB Benchmarks (Patch `0010` → Patch `0017`)
+### Final V100 32GB Benchmarks (Patch `0010` → Patch `0018`)
 
-| Workload | Patch `0010` | Patch `0014` | Patch `0016`/`0017` | Notes |
+| Workload | Patch `0010` | Patch `0014` | Patch `0016`–`0018` | Notes |
 |---|---:|---:|---:|---|
 | 8k DFly2 `n_max=3` avg (`math / code / ja`) | 55.63 t/s | 56.57 t/s | **57.49 t/s** (`65.70 / 58.91 / 47.86`) | `code 58.91 t/s` (`42.44 ms/rnd`) |
 | 8k DFly2 `n_max=6` avg (`math / code / ja`) | 51.12 t/s | 50.09 t/s | **52.14 t/s** (`62.83 / 47.32 / 46.26`) | `math 62.83 t/s` (`47.19 ms/rnd`) |
@@ -206,4 +206,4 @@ Verified on Tesla V100-PCIE-32GB GPU 0 (`base-exact.gguf` + `qsa-indexer-v2-q8_0
 | `s3` | 35 | `8.6%` | `20.0%` | `22.9%` | `22.9%` | `31.4%` | `57.1%` | `60.0%` | `28.6%` / `0.0%` |
 | `s4` | 21 | `14.3%` | `14.3%` | `9.5%` | `23.8%` | `23.8%` | `57.1%` | `52.4%` | `33.3%` / `4.8%` |
 
-- Clean `git am` of all 17 patches (`0001`–`0017`) verified on fresh upstream `llama.cpp` `b13004` (`a105b1924`).
+- Clean `git am` of all 18 patches (`0001`–`0018`) verified on fresh upstream `llama.cpp` `b13004` (`a105b1924`).

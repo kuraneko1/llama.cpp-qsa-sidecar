@@ -68,7 +68,7 @@ LLAMA_DFLY2_DMTP=1 ./build/bin/llama-server -m Qwen3.8-27B-Q4_K_M.gguf \
 | `LLAMA_QSA_UNION_K` | `3072` / `3584` | Override union cell budget (`3072` for `T<=4`, `3584` for `T=5..8`) |
 | `LLAMA_SPEC_ADAPTIVE` | `1` | Online smooth 2-regime (`T<=4`/`T>=5`) global prefix controller for DFly2 (`0` to disable) |
 | `LLAMA_SPEC_ADAPTIVE_MTP` | `0` | Opt-in online adaptive draft length for built-in MTP |
-| `LLAMA_DFLY2_DMTP` | `0` | Opt-in DMTP hybrid: built-in MTP predicts slot 1, DFly2 predicts slots `2..N` (Patch `0018`) |
+| `LLAMA_DFLY2_DMTP` | `0` | Opt-in DMTP hybrid: built-in MTP predicts slot 1, DFly2 predicts slots `2..N` (Patches `0017`–`0018`) |
 | `LLAMA_DFLY2_HEAD_Q4K` | `0` | Opt-in load-time `Q4_K` requantization of the DFly2 LM head (`+~50s` startup) |
 
 ## Speculative Drafter Comparison
@@ -112,5 +112,5 @@ Single-token QSA vs dense: `34.52` vs `33.04 t/s` (`+4.5%`) at 32k, `33.56` vs `
 - **Base Model:** Qwen Team, [`Qwen/Qwen3.8-27B`](https://huggingface.co/Qwen/Qwen3.8-27B) (Apache-2.0)
 - **QSA:** Qwen Team, *On the Design of Qwen3.8-Next Architecture: Evaluation, Efficiency, and Training Stability* ([arXiv:2608.30320](https://arxiv.org/abs/2608.30320))
 - **Compared Drafters:** MTP ([DeepSeek-V3 §2.2, arXiv:2412.19437](https://arxiv.org/abs/2412.19437)), DFlash ([arXiv:2602.06036](https://arxiv.org/abs/2602.06036)), DFlash 2 ([Inco AI Blog](https://inco.ai/blog/dflash2/)), DSpark ([arXiv:2607.05147](https://arxiv.org/abs/2607.05147)), EAGLE-3 ([arXiv:2503.01840](https://arxiv.org/abs/2503.01840))
-- **Ecosystem:** [llama.cpp](https://github.com/ggml-org/llama.cpp) (MIT), [Niko1221/Strata](https://github.com/Niko1221/Strata) (MIT), [Tencent-Hunyuan/Hy4-flash](https://github.com/Tencent-Hunyuan/Hy4-flash) (Tencent Hy License 1.0)
+- **Ecosystem:** [llama.cpp](https://github.com/ggml-org/llama.cpp) (MIT), [Niko1221/Strata](https://github.com/Niko1221/Strata) (MIT), [Tencent-Hunyuan/Hy4-flash](https://github.com/Tencent-Hunyuan/Hy4-flash) (Tencent Hy License 1.0, architectural reference only)
 - **License:** MIT (`LICENSE`).
