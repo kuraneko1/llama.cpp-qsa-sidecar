@@ -1,0 +1,181 @@
+From 615fce1c14fe80ae8d8a15f768db836505ca0ab7 Mon Sep 17 00:00:00 2001
+From: kuraneko1 <98832587+kuraneko1@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 09:39:50 +0900
+Subject: [PATCH 16/16] spec: smooth 2-regime T<=4/T>=5 cost controller, global
+ prefix selection & continuous ver_base_ms
+
+---
+ common/speculative.cpp | 98 +++++++++++++++++++++++++++++++++++-------
+ 1 file changed, 82 insertions(+), 16 deletions(-)
+
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index 877b9942f..553abc7a3 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -1927,6 +1927,8 @@ public:
+ 
+ // Online expected-value cost-model controller for speculative draft truncation.
+ // Purely timing + confidence based (backend-agnostic across CUDA, Vulkan, Metal, CPU).
++// Uses a smooth 2-regime model (T<=4 baseline + smoothed T>=5 excess ratio) with
++// global prefix selection so bucket-level timing jitter never causes over-truncation.
+ struct common_speculative_cost_controller {
+     static constexpr int kMaxT = 16;
+ 
+@@ -1934,10 +1936,14 @@ struct common_speculative_cost_controller {
+     bool   per_slot_cost = true; // true for sequential drafters (MTP); false for single-graph drafters (DFly2)
+     double ema_bb_ms     = 0.0;
+     double ema_slot_ms   = 0.0;
+-    double ema_ver_ms[kMaxT + 1] = {};
+-    bool   has_ver_ms[kMaxT + 1] = {};
++    double ema_ver_ms[kMaxT + 1]  = {};
++    bool   has_ver_ms[kMaxT + 1]  = {};
++    int    ver_obs_cnt[kMaxT + 1] = {};
+     bool   has_any_ver   = false;
+     double ver_base_ms   = 0.0;
++    // Smoothed excess ratio for T>=5 relative to linear 1 + 0.14*(T-1) prior (captures mmvq->mmq cliff or long-ctx amortization)
++    double ema_hi_excess = 0.0;
++    bool   has_hi_excess = false;
+ 
+     using clock = std::chrono::steady_clock;
+     bool              awaiting_ver = false;
+@@ -1977,20 +1983,32 @@ struct common_speculative_cost_controller {
+         if (ms <= 0.05 || ms > 5000.0) {
+             return;
+         }
++        const int obs = ver_obs_cnt[T_ver]++;
++        const double linear_prior = (has_any_ver ? ver_base_ms : 25.0) * (1.0 + 0.14 * (double) (T_ver - 1));
++        // Ignore cold-graph capture spikes on first observation of a new T bucket
++        if (obs == 0 && has_any_ver && ms > 1.7 * linear_prior) {
++            return;
++        }
+         if (!has_ver_ms[T_ver]) {
+             ema_ver_ms[T_ver] = ms;
+             has_ver_ms[T_ver] = true;
+-        } else {
++        } else if (ms <= 1.7 * ema_ver_ms[T_ver]) {
+             ema_ver_ms[T_ver] = 0.8 * ema_ver_ms[T_ver] + 0.2 * ms;
++        } else {
++            return;
+         }
+         const double implied_base = ms / (1.0 + 0.14 * (double) (T_ver - 1));
+         if (!has_any_ver) {
+             ver_base_ms = implied_base;
+             has_any_ver = true;
+-        } else if (T_ver == 1) {
+-            ver_base_ms = ema_ver_ms[1];
+-        } else if (!has_ver_ms[1]) {
+-            ver_base_ms = 0.8 * ver_base_ms + 0.2 * implied_base;
++        } else if (T_ver <= 4) {
++            // Continuously track ver_base_ms (never freeze on T=1 when context grows)
++            ver_base_ms = 0.85 * ver_base_ms + 0.15 * implied_base;
++        } else if (ver_base_ms > 0.1) {
++            // Track non-negative smoothed excess ratio for T>=5 (captures mmvq->mmq cliff without under-pricing long-ctx drafts)
++            const double excess = std::min(0.25, std::max(0.0, (ms / ver_base_ms) - (1.0 + 0.14 * (double) (T_ver - 1))));
++            ema_hi_excess = has_hi_excess ? (0.9 * ema_hi_excess + 0.1 * excess) : excess;
++            has_hi_excess = true;
+         }
+     }
+ 
+@@ -2024,6 +2042,50 @@ struct common_speculative_cost_controller {
+         return base * (1.0 + 0.14 * (double) (T - 1));
+     }
+ 
++    // Smooth noise-free verify cost for single-graph drafters (DFly2):
++    // T<=4 uses smooth monotonic 1 + 0.14*(T-1); T>=5 adds smoothed empirical regime offset.
++    double smooth_ver_ms(int T) const {
++        const double base = has_any_ver ? ver_base_ms : 25.0;
++        double factor = 1.0 + 0.14 * (double) std::max(0, T - 1);
++        if (T >= 5 && has_hi_excess) {
++            factor = std::max(1.0 + 0.14 * 3.0 + 0.04 * (double) (T - 4), factor + ema_hi_excess);
++        }
++        return base * factor;
++    }
++
++    // Global optimal prefix selection for single-graph drafters (DFly2) whose slots are all already computed.
++    int choose_prefix(const double * p_slots, int n_avail, int n_min) const {
++        if (!enabled || !has_any_ver || n_avail <= n_min) {
++            return n_avail;
++        }
++        int    best_k    = n_min;
++        double best_rate = -1.0;
++        double surv      = 1.0;
++        double exp_acc   = 0.0;
++        for (int k = 0; k <= n_avail; ++k) {
++            if (k > 0) {
++                double p = p_slots[k - 1];
++                if (!std::isfinite(p)) {
++                    break;
++                }
++                p = std::min(1.0, std::max(0.0, p));
++                surv    *= p;
++                exp_acc += surv;
++            }
++            if (k < n_min) {
++                continue;
++            }
++            const double E_k  = 1.0 + exp_acc;
++            const double C_k  = ema_bb_ms + smooth_ver_ms(k + 1);
++            const double rate = E_k / std::max(0.1, C_k);
++            if (rate > best_rate) {
++                best_rate = rate;
++                best_k    = k;
++            }
++        }
++        return best_k;
++    }
++
+     // Returns true to stop BEFORE accepting 1-indexed slot `s` (which has already been drafted).
+     bool should_stop(int s, double p_slot, double & surv, double & exp_acc) const {
+         if (!enabled || !has_any_ver) {
+@@ -2036,12 +2098,9 @@ struct common_speculative_cost_controller {
+         const double surv_next = surv * p_slot;
+         const double E_cur     = 1.0 + exp_acc;
+         const double E_nxt     = 1.0 + exp_acc + surv_next;
+-        // Slot `s` has already been computed (sunk cost in both branches).
+-        // Use smooth monotonic linear verify cost for single-graph drafters (immune to cold CUDA-graph outliers).
+         const double sunk_draft = ema_bb_ms + (double) s * ema_slot_ms;
+-        const double base       = has_any_ver ? ver_base_ms : 25.0;
+-        const double cost_cur   = per_slot_cost ? (sunk_draft + ver_ms(s))     : (sunk_draft + base * (1.0 + 0.14 * (double) (s - 1)));
+-        const double cost_nxt   = per_slot_cost ? (sunk_draft + ver_ms(s + 1)) : (sunk_draft + base * (1.0 + 0.14 * (double) s));
++        const double cost_cur   = per_slot_cost ? (sunk_draft + ver_ms(s))     : (sunk_draft + smooth_ver_ms(s));
++        const double cost_nxt   = per_slot_cost ? (sunk_draft + ver_ms(s + 1)) : (sunk_draft + smooth_ver_ms(s + 1));
+         if ((cost_nxt / E_nxt) > (cost_cur / E_cur)) {
+             return true;
+         }
+@@ -3299,7 +3358,8 @@ struct common_speculative_impl_draft_dfly2 final : public common_speculative_imp
+             result.clear();
+             result.reserve((size_t) n_draft);
+ 
+-            double surv = 1.0, exp_acc = 0.0;
++            double p_slots[common_speculative_cost_controller::kMaxT];
++            int32_t n_avail = 0;
+             for (int32_t s = 0; s < n_draft; ++s) {
+                 const float * r   = packed + (size_t) s * (size_t) n_embd;
+                 const llama_token tok = (llama_token) std::lround(r[0]);
+@@ -3308,14 +3368,20 @@ struct common_speculative_impl_draft_dfly2 final : public common_speculative_imp
+                 if (params.p_min > 0.0f && s >= params.n_min && conf < params.p_min) {
+                     break;
+                 }
+-                if (s >= params.n_min && cost_ctrl.should_stop(s + 1, (double) conf, surv, exp_acc)) {
+-                    break;
+-                }
+                 result.push_back(tok);
++                if (n_avail < common_speculative_cost_controller::kMaxT) {
++                    p_slots[n_avail++] = (double) conf;
++                }
+                 if (vocab_tgt && llama_vocab_is_eog(vocab_tgt, tok)) {
+                     break;
+                 }
+             }
++            if (n_avail > params.n_min) {
++                const int32_t best_k = cost_ctrl.choose_prefix(p_slots, n_avail, params.n_min);
++                if (best_k < (int32_t) result.size()) {
++                    result.resize((size_t) best_k);
++                }
++            }
+ 
+             if ((int32_t) result.size() < params.n_min) {
+                 result.clear();
+-- 
+2.43.0
+
