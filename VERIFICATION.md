@@ -278,25 +278,6 @@ Tesla PG500-216 (V100 32GB, HBM2 ECC on), `CUDA_VISIBLE_DEVICES=1`, `base-exact.
 - **Legacy restore (#23):** restoring a slot file without speculative state no longer drafts from stale MTP state; the prompt is reprocessed (`cache 0, prefill 1028`). Normal prompt-cache reuse is unaffected (`cache 1018, prefill 10`).
 - **Graph slot (#33):** plain model compute buffer `39 → 24 MiB` versus `dd60ec692`; decode unchanged (5 interleaved rounds, median `9128 → 9142 t/s`).
 
-### Speculative vs non-speculative text (RTX 4070)
-
-| Prompt (`max_tokens=160`, greedy) | No spec | DFly2 `n_max=3` | Accepted | Text |
-|---|---:|---:|---:|---|
-| code | 3.19 t/s | 8.41 t/s | 87/90 | identical |
-| math | 3.17 t/s | 7.72 t/s | 114/132 | identical |
-| ja | 3.13 t/s | 3.98 t/s | 64/170 | differs from token 9 |
-
-The `ja` split happens at a near-tie, and batching alone flips it with speculation off. Next-token probabilities after `春は、桜が満開になるなど`:
-
-| Computation | Speculation | `花` | `自然` | Chosen |
-|---|---|---:|---:|---|
-| Prompt batched, answer one token at a time (default) | off | 19.07% | 19.39% | `自然` |
-| Same prefix fed as one batch | off | 19.67% | 18.70% | `花` |
-| Everything one token at a time (`-ub 1`) | off | 19.44% | 18.51% | `花` |
-| DFly2 verify | on | 20.90% | 19.66% | `花` |
-
-With an identical computation path the probabilities repeat exactly (`-ub 1`, two request forms: identical to the last digit), so the difference comes from batch shape, not from speculation.
-
 ### Clean 21-patch `git am`
 
 All 21 patches (`0001`–`0021`) apply cleanly onto detached `a105b1924`; the resulting tree (`4ca317f32b7a`) is byte-identical to `qsa-llama.cpp` `HEAD` (`1dc85518f`). Patches `0001`–`0020` changed only in their `[PATCH n/21]` subject line.
