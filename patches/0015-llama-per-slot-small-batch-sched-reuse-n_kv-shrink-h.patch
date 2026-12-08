@@ -1,7 +1,7 @@
 From 47bba5a131bfaf2106d29b162364e674a360d941 Mon Sep 17 00:00:00 2001
 From: kuraneko1 <98832587+kuraneko1@users.noreply.github.com>
 Date: Mon, 7 Dec 2026 09:29:09 +0900
-Subject: [PATCH 15/20] llama: per-slot small-batch sched reuse & n_kv shrink
+Subject: [PATCH 15/21] llama: per-slot small-batch sched reuse & n_kv shrink
  hysteresis
 
 ---

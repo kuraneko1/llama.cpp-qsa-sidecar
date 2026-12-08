@@ -1,7 +1,7 @@
 # llama.cpp-qsa-sidecar
 
-> **Research Preview** — Clean patch series (`0001`–`0020`) on upstream [`ggml-org/llama.cpp` `b13004` (`a105b1924`)](https://github.com/ggml-org/llama.cpp/commit/a105b1924) adding **Qwen Sparse Attention (QSA)** ([arXiv:2608.30320](https://arxiv.org/abs/2608.30320)) and **DFly2** ([arXiv:2611.34776](https://arxiv.org/abs/2611.34776)) sidecar speculative decoding using **strictly universal `ggml` ops** (zero GPU-specific CUDA kernels).
-> **Honest status:** On a single V100 32GB, DFly2 delivers **1.46×–1.52×** over QSA baseline (`57.49 t/s` 8k avg, `48.60 t/s` 27.4k), and **DMTP** (DFly2 + MTP hybrid, [arXiv:2611.37561](https://arxiv.org/abs/2611.37561)) reaches **1.53×** (`57.96 t/s` 8k avg), while Qwen3.8's built-in **MTP** (`blk.64`, the 65th GGUF block / built-in 1L Multi-Token Prediction head) remains faster today (**1.68×–1.76×**, zero extra weights).
+> **Research Preview** — Clean patch series (`0001`–`0021`) on upstream [`ggml-org/llama.cpp` `b13004` (`a105b1924`)](https://github.com/ggml-org/llama.cpp/commit/a105b1924) adding **Qwen Sparse Attention (QSA)** ([arXiv:2608.30320](https://arxiv.org/abs/2608.30320)) and **DFly2** ([arXiv:2611.34776](https://arxiv.org/abs/2611.34776)) sidecar speculative decoding using **strictly universal `ggml` ops** (zero GPU-specific CUDA kernels).
+> **Honest status:** On a single V100 32GB, DFly2 delivers **1.46×–1.52×** over QSA baseline (`57.49 t/s` 8k avg, `48.60 t/s` 27.4k), and **DMTP** (DFly2 + MTP hybrid, [arXiv:2611.37561](https://arxiv.org/abs/2611.37561)) reaches **1.53×** (`57.96 t/s` 8k avg), while Qwen3.8's built-in **MTP** (`blk.64`, the 65th GGUF block / built-in 1L Multi-Token Prediction head) remains faster today (**1.68×–1.76×**, zero extra weights). Patch `0021` makes multi-token verify attend to every QSA-selected cell (lossless union): in a same-GPU A/B it gains `+2–4%` at 8k but costs DFly2 `n_max=3` `-8%` at 27.4k ([details](#patch-0021-ab-v100-gpu1-0020--0021)).
 > **Why this repo exists:** It independently verifies that the DFly2 paper's **zero draft KV cache**, **zero draft prefill**, and **target KV + QSA Top-K sharing** work end-to-end in `llama.cpp` on Qwen3.8-27B (`qwen35` architecture: 48 Gated DeltaNet recurrent layers + 16 QSA full-attention layers), providing a clean research baseline.
 
 - **Pre-converted GGUF sidecars (QSA indexer + DFly2):** [`higa2515/Qwen3.8-27B-QSA-DFly2-GGUF`](https://huggingface.co/higa2515/Qwen3.8-27B-QSA-DFly2-GGUF)
@@ -9,7 +9,7 @@
 - **Checkpoints:** DFly2 BF16 Step 3100 [`higa2515/Qwen3.8-27B-QSA-DFly2`](https://huggingface.co/higa2515/Qwen3.8-27B-QSA-DFly2) · Merged QSA BF16 [`higa2515/Qwen3.8-27B-QSA-BF16`](https://huggingface.co/higa2515/Qwen3.8-27B-QSA-BF16) · Merged QSA GGUF [`higa2515/Qwen3.8-27B-QSA-GGUF`](https://huggingface.co/higa2515/Qwen3.8-27B-QSA-GGUF)
 - **Upstream base & training code:** [`Qwen/Qwen3.8-27B`](https://huggingface.co/Qwen/Qwen3.8-27B) (Apache-2.0) · QSA indexer training [`kuraneko1/qsa-indexer-forge`](https://github.com/kuraneko1/qsa-indexer-forge) · DFly2 drafter training [`kuraneko1/qsa-dfly2`](https://github.com/kuraneko1/qsa-dfly2)
 
-## Patch Series (`0001`–`0020`, [`b13004` / `a105b1924`](https://github.com/ggml-org/llama.cpp/commit/a105b1924))
+## Patch Series (`0001`–`0021`, [`b13004` / `a105b1924`](https://github.com/ggml-org/llama.cpp/commit/a105b1924))
 
 | Patch | Summary |
 |---|---|
@@ -22,6 +22,7 @@
 | `0012`–`0014` | QSA F32 `pool_mask`/2-tree sum & `Q8_0`/`F16` indexer (`qsa-indexer-v2-q8_0.gguf`, 55.7 MB), Qwen35 48L `ggml_swiglu_split` & `build_rs` guard, DFly2 load-time QKV (de-interleaved Q/Gate) + FFN Gate+Up + `corr_kv_blk` fusion & direct F16 mask |
 | `0015`–`0019` | Per-slot small-batch `ggml_backend_sched` reuse & `n_kv` shrink hysteresis, smooth 2-regime `T<=4`/`T>=5` cost controller & global prefix selection, opt-in DMTP hybrid (`LLAMA_DFLY2_DMTP=1`), multi-seq QSA & DMA safety guards |
 | `0020` | `build_qsa_sel` `live_pool` partial-block tail guard, `resolve_fused_ops` `found_op` Volta multi-seq guard, `encode()` `ev_layer_inp` sync, `pure_greedy` / `has_embd` / DMTP `-fa off` / `pending_h` / `llama-bench` `cstate` guards, `LLM_ARCH_DFLY2` `test-llama-archs` skip, `convert_qsa_indexer_to_gguf.py --outtype {f32,f16,q8_0}` + BF16/F16 inputs, in-tree `docs/qsa-sidecar.md` update |
+| `0021` | Review fixes for [issues #21–#33](https://github.com/kuraneko1/llama.cpp-qsa-sidecar/issues?q=is%3Aissue): lossless `T=2..8` verify union (`T × n_sel` cells, `LLAMA_QSA_UNION_APPROX=1` opt-out), DFly2 transposed-V stride, seq/pos-validated DFly2 QSA row lookup & newest-2048-cell dense fallback, fused top-k mask & per-batch-shape `kv_rows` probes, CPU_REPACK-safe DFly2 weight reads, DMTP/MTP state in prompt cache / checkpoints / slot copies, effective-sampler-chain backend greedy, drafter/target validation |
 
 ## Apply & Build
 
@@ -73,7 +74,8 @@ LLAMA_DFLY2_DMTP=1 ./build/bin/llama-server -m Qwen3.8-27B-Q4_K_M.gguf \
 | `LLAMA_ARG_QSA_INDEXER` | *(unset)* | Path to QSA indexer sidecar GGUF (equivalent to `--qsa-indexer`; comma-separated list supported in `llama-bench`) |
 | `LLAMA_KV_ROWS_DISABLE` | `0` | Set to `1` (non-zero) to disable single-token `ggml_flash_attn_ext_rows` (`kv_rows`) and fall back to full-mask attention (`0` keeps `kv_rows` enabled) |
 | `LLAMA_QSA_UNION_VERIFY` | `1` | Static Top-K union gather for single-sequence QSA verify `T=2..8` (`0` to fall back to full-context mask) |
-| `LLAMA_QSA_UNION_K` | `0 (auto)` | Override union cell budget (`0` auto-selects `3072` for `T<=4` and `3584` for `T=5..8`; padded to 256 when `>= n_sel`) |
+| `LLAMA_QSA_UNION_K` | `0 (auto)` | Union cell capacity, padded to 256. Default (exact) mode uses at least `T × n_sel` cells (`8,448` at `T=4`) and falls back to the full-context mask when `n_kv < 3 × capacity`; with `LLAMA_QSA_UNION_APPROX=1` the default is `3072` (`T<=4`) / `3584` (`T=5..8`) |
+| `LLAMA_QSA_UNION_APPROX` | `0` | Set to `1` to restore the capped `0010`–`0020` union (faster at long context, but cells selected only by later verify tokens can be dropped, which can change greedy output) |
 | `LLAMA_SPEC_BACKEND_GREEDY` | `1` | GPU `ggml_argmax` on pure greedy verify & skip 248k CPU logit scan (`0` to disable) |
 | `LLAMA_SPEC_ADAPTIVE` | `1` | Online smooth 2-regime (`T<=4`/`T>=5`) global prefix cost controller for DFly2 (`0` to disable) |
 | `LLAMA_SPEC_ADAPTIVE_MTP` | `0` | Opt-in online adaptive draft length for standalone built-in MTP |
@@ -106,6 +108,23 @@ Tested on `base-exact.gguf` (`Qwen3.8-27B` `UD-Q4_K_M`) + `qsa-indexer-v2-q8_0.g
 | QSA + DMTP `n_max=3` (`LLAMA_DFLY2_DMTP=1`) | **57.96 t/s** (`66.62 / 57.97 / 49.29`) | **1.53×** | 46.76 t/s (`53.74 ms/rnd`, `tau=2.53`) | 1.41× | PASS |
 | **QSA + Built-in MTP `n_max=3`** | **63.68 t/s** (`71.42 / 64.93 / 54.68`, `44.87 ms/rnd`) | **1.68×** | **58.63 t/s** (`54.30 ms/rnd`, `tau=3.20`) | **1.76×** | PASS |
 
+### Patch `0021` A/B (V100 GPU1, `0020` → `0021`)
+
+Same GPU, same session, configurations interleaved, one run each: Z170 GPU1 (`Tesla PG500-216` V100 32GB, HBM2 ECC on, so absolute numbers sit below the GPU0 table above), `-ngl 99 -np 1 -fa 1`, greedy. 27.4k uses `-c 40960 -ctk q8_0 -ctv q8_0` (`prompt_n = 27,383`). The `0021` build is the first 12 fix commits (`dd60ec692`); the last 5 commits (multi-slot / restore / sampler / graph-slot fixes) were checked on the RTX 4070 instead because both Z170 GPUs were busy (see [`VERIFICATION.md`](VERIFICATION.md)).
+
+| Configuration | 8k avg (`math / code / ja`) | 27.4k t/s | 27.4k ms/rnd |
+|---|---:|---:|---:|
+| QSA baseline | 33.96 → **34.99** (`+3.0%`) | 30.96 → 30.96 | — |
+| QSA + DFly2 `n_max=3` | 50.79 → **51.82** (`+2.0%`) | 43.78 → **40.26** (`-8.0%`) | 57.40 → 63.26 |
+| QSA + DFly2 `n_max=6` | 47.39 → **48.30** (`+1.9%`) | 41.85 → **40.43** (`-3.4%`) | 66.15 → 69.47 |
+| QSA + Built-in MTP `n_max=3` | 56.37 → **57.46** (`+1.9%`) | 43.70 → 46.23* | 59.87 → 65.58 |
+| QSA + DMTP `n_max=3` | 51.88 → **53.97** (`+4.0%`) | 41.91 → **41.43** (`-1.1%`) | 59.18 → 65.86 |
+
+- 8k gains and the 27.4k prefill gain (`623 → 640 t/s`) come from the fused top-k mask now being enabled (#24).
+- The 27.4k per-round cost (`+5–11%`) is the lossless union: at `T=4` verify gathers `8,448` instead of `3,072` cells (at `T=7` the exact union exceeds `n_kv / 3`, so verify uses the full-context mask). `LLAMA_QSA_UNION_APPROX=1` restores the `0020` speed.
+- \*MTP generated different text in the two builds (`tau 2.63 → 3.05`), so its t/s is not a like-for-like comparison; per-round time rose `+9.5%`.
+- Needle `AURORA-9421` PASS in every long run; QSA-baseline output identical between builds.
+
 Single-token QSA vs dense: `34.52` vs `33.04 t/s` (`+4.5%`) at 32k, `33.56` vs `27.36 t/s` (`+22.7%`) at 64k, `9/9 (100%)` needle recall across 32k/64k/120k. Full verification logs, quantization/QSA ablations, and DFly2 Logit Lens diagnostics live in [`VERIFICATION.md`](VERIFICATION.md).
 
 ![DFly2 vs MTP benchmarks](assets/dfly2-benchmarks.png)
@@ -113,8 +132,9 @@ Single-token QSA vs dense: `34.52` vs `33.04 t/s` (`+4.5%`) at 32k, `33.56` vs `
 ## Limitations
 
 - **MTP remains faster on V100:** DFly2's per-round latency (`42.44` vs `45.16 ms/rnd` on 8k `code`) is already faster than MTP, but Step 3100 acceptance length (`tau = 2.51` vs `2.94` on 8k `code`, where `tau = 1 + mean accepted draft tokens`) limits throughput. Ablation + Logit Lens diagnostics ([`VERIFICATION.md`](VERIFICATION.md)) show quantization (`-0.04`) and QSA sparsity (`-0.03`) are minor; closing the gap requires further drafter training (stronger `CorrSwiGLU`, `L0`–`L4` deep supervision, higher code/multilingual data ratio).
-- **Verify union gather scope:** Static Top-K union gather (`3,072`/`3,584` cells) applies to single-sequence (`-np 1`) `T=2..8` verify batches when `n_kv >= 3 * n_union`; batches with `T > 8` or multiple concurrent sequences fall back to the full-context QSA mask.
-- **Scope:** Verified on Qwen3.8-27B QSA (`qwen35`: 48 Gated DeltaNet + 16 QSA full-attention layers) single-slot (`-np 1`) inference.
+- **Verify union gather scope:** Since `0021` the Top-K union holds every cell selected by any verify token (`T × n_sel`, padded to 256) and applies to single-sequence `T=2..8` verify batches when `n_kv >= 3 * n_union`; otherwise (`T > 8`, multiple concurrent sequences, or shorter contexts) verify uses the full-context QSA mask. `LLAMA_QSA_UNION_APPROX=1` restores the faster capped union (`3,072`/`3,584` cells), which can drop cells selected only by later tokens.
+- **Speculative vs non-speculative text:** Speculative output equals the target's greedy choice as computed in the verify batch. Byte-identical text versus one-token-at-a-time decoding is not guaranteed, because the batch shape changes the kernels' accumulation order and can flip near-ties. This happens without speculation too: on the RTX 4070 the same `ja` prefix gives `自然 19.39% / 花 19.07%` when decoded one token at a time and `花 19.67% / 自然 18.70%` when the same prefix is batched (details in [`VERIFICATION.md`](VERIFICATION.md)).
+- **Scope:** Benchmarked on Qwen3.8-27B QSA (`qwen35`: 48 Gated DeltaNet + 16 QSA full-attention layers) single-slot (`-np 1`) inference; `0021` adds multi-slot (`-np 2`) correctness checks (concurrent requests, slot copies, restores) but no multi-slot benchmarks.
 
 ## Credits & Licenses
 

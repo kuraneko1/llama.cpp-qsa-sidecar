@@ -1,6 +1,6 @@
-# Verification (2026-12-08, Patches `0001`–`0020`)
+# Verification (2026-12-09, Patches `0001`–`0021`)
 
-Upstream base: [`ggml-org/llama.cpp` `b13004` (`a105b1924`)](https://github.com/ggml-org/llama.cpp/commit/a105b1924) (strictly universal `ggml` ops, zero GPU-specific CUDA kernels). Applying `patches/0001-*.patch` through `patches/0020-*.patch` via `git am` also creates `docs/qsa-sidecar.md`, `convert_qsa_indexer_to_gguf.py` (`--outtype {f32,f16,q8_0}`), `convert_dfly2_to_gguf.py`, and `scripts/qsa-strip-indexer.py` inside the patched `llama.cpp` tree.
+Upstream base: [`ggml-org/llama.cpp` `b13004` (`a105b1924`)](https://github.com/ggml-org/llama.cpp/commit/a105b1924) (strictly universal `ggml` ops, zero GPU-specific CUDA kernels). Applying `patches/0001-*.patch` through `patches/0021-*.patch` via `git am` also creates `docs/qsa-sidecar.md`, `convert_qsa_indexer_to_gguf.py` (`--outtype {f32,f16,q8_0}`), `convert_dfly2_to_gguf.py`, and `scripts/qsa-strip-indexer.py` inside the patched `llama.cpp` tree.
 
 Models used:
 
@@ -233,3 +233,70 @@ Verified on Tesla V100-PCIE-32GB GPU 0 (`base-exact.gguf` + `qsa-indexer-v2-q8_0
   - **8k DMTP `n_max=3` (`LLAMA_DFLY2_DMTP=1`)**: `math 60.87 t/s` (`tau = 3.05`, `172/235`), `code 46.51 t/s` (`tau = 2.25`, `142/263`), `ja 47.30 t/s` (`tau = 2.19`, `139/247`) → avg **`51.56 t/s`** (`+0.84 t/s` over standalone DFly2 on ECC-on GPU 1).
   - **27.4k DFly2 `n_max=3` (`-c 40960 -ctk q8_0 -ctv q8_0`, `prompt_n = 27,383`)**: **`44.22 t/s`** (`57.59 ms/rnd`, **`tau = 2.56`**, `117/193 = 60.6%` draft acceptance, `72/72` generation graphs reused), needle `AURORA-9421` **PASS** (`hit = True`).
 - **Clean 20-patch `git am` verification**: all 20 patches (`0001`–`0020`) apply cleanly with zero warnings onto detached [`ggml-org/llama.cpp` `b13004` (`a105b1924`)](https://github.com/ggml-org/llama.cpp/commit/a105b1924), yielding a worktree 100% byte-identical to `qsa-llama.cpp` `HEAD` (`a2dad0a2feb345d6f37e1a61a3c49f1360a40d38`).
+
+## Patch `0021` — Review Fixes (#21–#33), Lossless Verify Union & Multi-Slot Safety (2026-12-09)
+
+`1dc85518f` on top of `a2dad0a2f` (squash of 17 review commits). Fixed issues:
+
+| Issue | Fix |
+|---|---|
+| #21 | `T=2..8` verify union sized to hold every selected cell (`GGML_PAD(T × n_sel, 256)`); before, cells selected only by later verify tokens could be dropped when the capped `3,072`/`3,584`-cell union overflowed. `LLAMA_QSA_UNION_APPROX=1` restores the capped union. |
+| #22 | DFly2 transposed target V stride uses `ggml_row_size(type, kv_size)`. |
+| #23 | DMTP forwards `get_state`/`set_state` to its MTP part; prompt cache, checkpoints and slot copies carry speculative state; MTP `pending_h` is position-tagged and an incomplete MTP prefix after a restore is rebuilt instead of drafting from stale state. |
+| #24 | The fused top-k mask probe runs with `fused_kv_rows` off, so it is no longer disabled by `!found_op`; DFly2 registers its flash-attention nodes. |
+| #25 / #32 | DFly2 dense fallback keeps the newest 2,048 eligible cells (was unbounded and kept the oldest); QSA selections are looked up by original batch row and every cell is checked for sequence membership and position before gathering. |
+| #26 / #27 | Graph-slot compute buffers and fused drafter weights appear in the memory breakdown (partial: fit estimation still omits them; issues stay open). |
+| #28 | Drafter/target structural validation before graph construction (partial: no checkpoint/tokenizer fingerprint; issue stays open). |
+| #29 | Backend greedy is used only when the effective sampler chain is argmax (covers `typ_p` and custom chains such as `samplers=["top_k"]`). |
+| #30 | DFly2 reads weights from non-readable (`CPU_REPACK`) buffers without crashing. |
+| #31 | `fused_kv_rows` vs `fused_kv_rows_batch` is chosen per batch shape (partial: probe coverage with `n_parallel > 1`; issue stays open). |
+| #33 | `n_outputs == 0` small ubatches get their own graph slot; large ubatches keep sharing slot 9 (a separate large-ubatch slot added a second scheduler arena to every model, so it was dropped). |
+
+### V100 A/B (Z170 GPU1, `0020` → `0021` @ `dd60ec692`)
+
+Tesla PG500-216 (V100 32GB, HBM2 ECC on), `CUDA_VISIBLE_DEVICES=1`, `base-exact.gguf` + `qsa-indexer-v2-q8_0.gguf` + `dfly2-p6c-Q4_K_M.gguf`, `-ngl 99 -np 1 -ngld 99 -fa 1`, greedy, 256 tokens (8k) / 192 tokens (27.4k, `-c 40960 -ctk q8_0 -ctv q8_0`, `prompt_n = 27,383`); configurations interleaved between builds, one run each.
+
+| Configuration | 8k avg t/s | 27.4k t/s | 27.4k ms/rnd |
+|---|---:|---:|---:|
+| QSA baseline | 33.96 → 34.99 | 30.96 → 30.96 | — |
+| DFly2 `n_max=3` | 50.79 → 51.82 | 43.78 → 40.26 | 57.40 → 63.26 |
+| DFly2 `n_max=6` | 47.39 → 48.30 | 41.85 → 40.43 | 66.15 → 69.47 |
+| Built-in MTP `n_max=3` | 56.37 → 57.46 | 43.70 → 46.23 (`tau 2.63 → 3.05`, different text) | 59.87 → 65.58 |
+| DMTP `n_max=3` | 51.88 → 53.97 | 41.91 → 41.43 | 59.18 → 65.86 |
+
+- Startup log (`-v`): `0020` `fused top-k mask probe emitted no matching nodes, set to disabled`; `0021` `fused top-k mask enabled`. 27.4k prefill `623 → 640 t/s`.
+- Needle `AURORA-9421` PASS in every long run. QSA-baseline output identical between builds.
+- The last 5 commits (`c4e83c2b5`, `a501f0788`, `cf70a5283`, `1cfa51800`, `e4d974eee`) were not re-benchmarked on V100 (both Z170 GPUs were in use by other jobs); they were verified on the RTX 4070 below.
+
+### RTX 4070 checks (`1dc85518f` tree, `sm_89`, 27B partially offloaded `-ngl 23`)
+
+- Selected `ctest` (`test-sampling`, `test-qsa-sidecar`, `test-server-component`, `test-generate-speculative-target`, `test-speculative-rejection-sampling`): **5/5 passed**.
+- Single-slot greedy, no speculation: 3 prompts × 32 tokens **identical** to `dd60ec692`. DFly2 / MTP / DMTP run and accept drafts; image input with `mmproj` and DFly2 answers correctly.
+- **Cross-sequence reads (#25/#32):** `-np 2`, DFly2, concurrent prompts of very different lengths so the batch is split; audited cells gathered by the drafter: `dd60ec692` **10,240** cells from the other sequence, `0021` **0**. A 1,783-token prompt run concurrently with a short one gives the same text and acceptance (`14/15`) as when run alone.
+- **Slot copy (#23):** every shared-prompt copy transfers the speculative boundary state (`20,484` bytes = position + `n_embd` hidden row).
+- **Sampler chain (#29):** `samplers=["top_k"], top_k=10, temperature=0` with MTP: `dd60ec692` forced `greedy`; `0021` keeps `top-k -> dist`, the same chain as without speculation.
+- **Legacy restore (#23):** restoring a slot file without speculative state no longer drafts from stale MTP state; the prompt is reprocessed (`cache 0, prefill 1028`). Normal prompt-cache reuse is unaffected (`cache 1018, prefill 10`).
+- **Graph slot (#33):** plain model compute buffer `39 → 24 MiB` versus `dd60ec692`; decode unchanged (5 interleaved rounds, median `9128 → 9142 t/s`).
+
+### Speculative vs non-speculative text (RTX 4070)
+
+| Prompt (`max_tokens=160`, greedy) | No spec | DFly2 `n_max=3` | Accepted | Text |
+|---|---:|---:|---:|---|
+| code | 3.19 t/s | 8.41 t/s | 87/90 | identical |
+| math | 3.17 t/s | 7.72 t/s | 114/132 | identical |
+| ja | 3.13 t/s | 3.98 t/s | 64/170 | differs from token 9 |
+
+The `ja` split happens at a near-tie, and batching alone flips it with speculation off. Next-token probabilities after `春は、桜が満開になるなど`:
+
+| Computation | Speculation | `花` | `自然` | Chosen |
+|---|---|---:|---:|---|
+| Prompt batched, answer one token at a time (default) | off | 19.07% | 19.39% | `自然` |
+| Same prefix fed as one batch | off | 19.67% | 18.70% | `花` |
+| Everything one token at a time (`-ub 1`) | off | 19.44% | 18.51% | `花` |
+| DFly2 verify | on | 20.90% | 19.66% | `花` |
+
+With an identical computation path the probabilities repeat exactly (`-ub 1`, two request forms: identical to the last digit), so the difference comes from batch shape, not from speculation.
+
+### Clean 21-patch `git am`
+
+All 21 patches (`0001`–`0021`) apply cleanly onto detached `a105b1924`; the resulting tree (`4ca317f32b7a`) is byte-identical to `qsa-llama.cpp` `HEAD` (`1dc85518f`). Patches `0001`–`0020` changed only in their `[PATCH n/21]` subject line.

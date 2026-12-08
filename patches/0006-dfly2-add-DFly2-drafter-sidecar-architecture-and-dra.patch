@@ -1,7 +1,7 @@
 From 2fda9ea1d33c9450f2ebfeb18f33216265ea47bd Mon Sep 17 00:00:00 2001
 From: kuraneko1 <98832587+kuraneko1@users.noreply.github.com>
 Date: Sun, 6 Dec 2026 07:58:15 +0900
-Subject: [PATCH 06/20] dfly2 : add DFly2 drafter sidecar architecture and
+Subject: [PATCH 06/21] dfly2 : add DFly2 drafter sidecar architecture and
  draft-dfly2 speculator
 
 - Add convert_dfly2_to_gguf.py (BF16/F32 GGUF export with ZeroCenteredRMSNorm 1+w fold, F32 sensitive tensors, I32 d2t)
