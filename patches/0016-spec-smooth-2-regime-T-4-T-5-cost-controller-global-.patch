@@ -1,7 +1,7 @@
 From 615fce1c14fe80ae8d8a15f768db836505ca0ab7 Mon Sep 17 00:00:00 2001
 From: kuraneko1 <98832587+kuraneko1@users.noreply.github.com>
 Date: Mon, 7 Dec 2026 09:39:50 +0900
-Subject: [PATCH 16/19] spec: smooth 2-regime T<=4/T>=5 cost controller, global
+Subject: [PATCH 16/20] spec: smooth 2-regime T<=4/T>=5 cost controller, global
  prefix selection & continuous ver_base_ms
 
 ---

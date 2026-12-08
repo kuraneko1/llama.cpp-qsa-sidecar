@@ -1,7 +1,7 @@
 From cb0f45630991ea5c94aea596dec7679bff4db566 Mon Sep 17 00:00:00 2001
 From: kuraneko1 <98832587+kuraneko1@users.noreply.github.com>
 Date: Mon, 7 Dec 2026 09:05:35 +0900
-Subject: [PATCH 14/19] dfly2/graph: load-time QKV (de-interleaved Q/Gate) &
+Subject: [PATCH 14/20] dfly2/graph: load-time QKV (de-interleaved Q/Gate) &
  FFN gate+up & corr_kv fusion, direct F16 mask, build_rs guard
 
 ---

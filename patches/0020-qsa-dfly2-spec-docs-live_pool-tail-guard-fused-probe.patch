@@ -1,0 +1,1056 @@
+From a2dad0a2feb345d6f37e1a61a3c49f1360a40d38 Mon Sep 17 00:00:00 2001
+From: kuraneko1 <98832587+kuraneko1@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 08:33:41 +0900
+Subject: [PATCH 20/20] qsa/dfly2/spec/docs: live_pool tail guard, fused probe
+ & encode sync, greedy/DMTP/bench guards, indexer --outtype
+
+---
+ common/speculative.cpp            |  49 ++++--
+ convert_qsa_indexer_to_gguf.py    |  59 +++++--
+ docs/qsa-sidecar.md               | 284 ++++++++++++++++++++----------
+ include/llama.h                   |   7 +-
+ src/llama-context.cpp             |  58 +++++-
+ src/llama-cparams.h               |   2 +-
+ src/llama-graph.cpp               |  12 +-
+ src/llama-kv-cache.cpp            |   2 +-
+ src/models/qsa.cpp                |   8 +-
+ src/models/qwen35.cpp             |   4 +-
+ tests/test-llama-archs.cpp        |   6 +-
+ tools/llama-bench/llama-bench.cpp |  24 ++-
+ tools/server/server-context.cpp   |  14 +-
+ 13 files changed, 382 insertions(+), 147 deletions(-)
+
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index bc7bfb544..6911b3277 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -2291,17 +2291,24 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+ 
+     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
+         cost_ctrl.reset();
++        if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
++            return;
++        }
+         // reset here rather than per round, or two identical requests differ
+         common_sampler_reset(smpls[seq_id].get());
+ 
++        auto * ctx_dft = this->params.ctx_dft;
++        const llama_pos pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx_dft), seq_id);
++
+         const int32_t N = (int32_t) prompt.size();
++        if (N <= 0 || pos_max < 0) {
++            // Clear pending_h when starting before prefill or on an empty/1-token prompt so prior requests never leak into pos = 0
++            std::fill(pending_h[seq_id].begin(), pending_h[seq_id].end(), 0.0f);
++        }
+         if (N <= 0) {
+             return;
+         }
+ 
+-        auto * ctx_dft = this->params.ctx_dft;
+-        const llama_pos pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx_dft), seq_id);
+-
+         if (pos_max < N - 1 && !is_mem_shared) {
+             SPC_WRN("ctx_dft pos_max=%d < N-1=%d - "
+                     "process() hook may not have run on every prefill ubatch "
+@@ -2349,6 +2356,13 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+         if (!is_mem_shared) {
+             batch.clear();
+ 
++            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
++                if (i_batch_beg[seq_id] >= 0 && batch_in.tokens[i_batch_beg[seq_id]].pos[0] == 0) {
++                    // Zero pending_h at pos = 0 so a prior request never leaks hidden state when process() precedes begin()
++                    std::fill(pending_h[seq_id].begin(), pending_h[seq_id].end(), 0.0f);
++                }
++            }
++
+             // pair each token with the tgt embedding shifted right by one position, and
+             // the first token of each sequence with the pending embedding from a previous run
+             // assumes that the tokens in the batch are sequential for each sequence
+@@ -3251,6 +3265,9 @@ struct common_speculative_impl_draft_dfly2 final : public common_speculative_imp
+ 
+         const char * env_dmtp = std::getenv("LLAMA_DFLY2_DMTP");
+         if (env_dmtp && std::atoi(env_dmtp) != 0 && llama_model_n_layer_nextn(model_tgt) > 0) {
++            const auto tgt_fa = llama_get_flash_attn_type(ctx_tgt);
++            const bool fa_disabled = (tgt_fa == LLAMA_FLASH_ATTN_TYPE_DISABLED);
++
+             auto mtp_cparams = llama_context_default_params();
+             mtp_cparams.ctx_type              = LLAMA_CONTEXT_TYPE_MTP;
+             mtp_cparams.n_ctx                 = llama_n_ctx(ctx_tgt);
+@@ -3258,16 +3275,29 @@ struct common_speculative_impl_draft_dfly2 final : public common_speculative_imp
+             mtp_cparams.n_ubatch              = llama_n_ubatch(ctx_tgt);
+             mtp_cparams.n_seq_max             = n_seq;
+             mtp_cparams.n_rs_seq              = 0;
+-            mtp_cparams.flash_attn_type       = LLAMA_FLASH_ATTN_TYPE_AUTO;
++            mtp_cparams.flash_attn_type       = fa_disabled ? LLAMA_FLASH_ATTN_TYPE_DISABLED : LLAMA_FLASH_ATTN_TYPE_AUTO;
+             mtp_cparams.kv_unified            = (n_seq > 1);
+-            mtp_cparams.type_k                = GGML_TYPE_Q8_0;
+-            mtp_cparams.type_v                = GGML_TYPE_Q8_0;
++            mtp_cparams.type_k                = fa_disabled ? GGML_TYPE_F16 : GGML_TYPE_Q8_0;
++            mtp_cparams.type_v                = fa_disabled ? GGML_TYPE_F16 : GGML_TYPE_Q8_0;
+             mtp_cparams.n_threads             = llama_n_threads(ctx_tgt);
+             mtp_cparams.n_threads_batch       = llama_n_threads_batch(ctx_tgt);
+             mtp_cparams.n_outputs_max         = n_seq;
+             mtp_cparams.n_outputs_max_per_seq = 1;
+ 
+-            ctx_mtp.reset(llama_init_from_model(const_cast<llama_model *>(model_tgt), mtp_cparams));
++            try {
++                ctx_mtp.reset(llama_init_from_model(const_cast<llama_model *>(model_tgt), mtp_cparams));
++            } catch (const std::exception &) {
++                ctx_mtp.reset();
++            }
++            if (!ctx_mtp && mtp_cparams.type_v != GGML_TYPE_F16) {
++                mtp_cparams.type_k = GGML_TYPE_F16;
++                mtp_cparams.type_v = GGML_TYPE_F16;
++                try {
++                    ctx_mtp.reset(llama_init_from_model(const_cast<llama_model *>(model_tgt), mtp_cparams));
++                } catch (const std::exception &) {
++                    ctx_mtp.reset();
++                }
++            }
+             if (ctx_mtp) {
+                 common_params_speculative mtp_sp = params_in;
+                 mtp_sp.draft.ctx_tgt          = ctx_tgt;
+@@ -3427,11 +3457,6 @@ struct common_speculative_impl_draft_dfly2 final : public common_speculative_imp
+             const llama_token slot1_tok = use_slot1 ? mtp_res[seq_id][0] : LLAMA_TOKEN_NULL;
+             if (use_slot1 && vocab_tgt && llama_vocab_is_eog(vocab_tgt, slot1_tok)) {
+                 result.push_back(slot1_tok);
+-                if (single_active) {
+-                    const double draft_ms = std::chrono::duration<double, std::milli>(
+-                            common_speculative_cost_controller::clock::now() - t_draft_all_beg).count();
+-                    cost_ctrl.on_draft_done(draft_ms, 1, 1);
+-                }
+                 continue;
+             }
+ 
+diff --git a/convert_qsa_indexer_to_gguf.py b/convert_qsa_indexer_to_gguf.py
+index b9e4bf98a..2088399d5 100755
+--- a/convert_qsa_indexer_to_gguf.py
++++ b/convert_qsa_indexer_to_gguf.py
+@@ -3,13 +3,14 @@
+ 
+ Two sources:
+ 
+-  * a merged QSA GGUF: its indexer tensors are copied byte for byte
++  * a merged QSA GGUF: its indexer tensors are copied byte for byte (when F32 and --outtype f32)
+         convert_qsa_indexer_to_gguf.py model-QSA.gguf --outfile qsa-indexer.gguf --indexer-version v2
+ 
+-  * the training indexer weights, .safetensors or .pt: the norms are stored as 1 + weight, computed in F32
++  * the training indexer weights, .safetensors or .pt (F32/F16/BF16): the norms are stored as 1 + weight, computed in F32
+         convert_qsa_indexer_to_gguf.py qsa_indexers.pt --outfile qsa-indexer.gguf --indexer-version v2
+ 
+-Indexer tensors are always F32. This script never converts them to another type.
++1D norm weights are always stored in F32; 2D projections (q_proj.weight, k_proj.weight) default to F32 and
++can be quantized to F16 or Q8_0 via --outtype {f32,f16,q8_0}.
+ """
+ 
+ from __future__ import annotations
+@@ -100,9 +101,19 @@ def read_merged_gguf(path: Path, args: argparse.Namespace) -> Indexer:
+             t = by_name.get(name)
+             if t is None:
+                 sys.exit(f"{path}: missing tensor {name}")
+-            if t.tensor_type != gguf.GGMLQuantizationType.F32:
+-                sys.exit(f"{path}: tensor {name} is {t.tensor_type.name}, indexer tensors must be F32")
+-            res.tensors[name] = np.array(t.data, dtype=np.float32, copy=True)
++            is_proj = suffix in ("q_proj.weight", "k_proj.weight")
++            if t.tensor_type == gguf.GGMLQuantizationType.F32:
++                res.tensors[name] = np.array(t.data, dtype=np.float32, copy=True)
++            elif is_proj and t.tensor_type in (
++                gguf.GGMLQuantizationType.F16,
++                gguf.GGMLQuantizationType.BF16,
++                gguf.GGMLQuantizationType.Q8_0,
++            ):
++                deq = gguf.quants.dequantize(t.data, t.tensor_type)
++                res.tensors[name] = np.ascontiguousarray(deq, dtype=np.float32).reshape(tuple(reversed(t.shape)))
++            else:
++                sys.exit(f"{path}: tensor {name} is {t.tensor_type.name}, expected F32" +
++                         (" (or F16/BF16/Q8_0 for projections)" if is_proj else ""))
+ 
+     n_found = sum(1 for n in by_name if re.match(r"blk\.\d+\.indexer\.", n))
+     if n_found != len(res.tensors):
+@@ -118,11 +129,21 @@ def load_safetensors(path: Path) -> dict[str, np.ndarray]:
+         for name, info in header.items():
+             if name == "__metadata__":
+                 continue
+-            if info["dtype"] != "F32":
+-                sys.exit(f"{path}: tensor {name} is {info['dtype']}, expected F32")
++            dtype = info["dtype"]
+             begin, end = info["data_offsets"]
+             f.seek(8 + header_size + begin)
+-            result[name] = np.frombuffer(f.read(end - begin), dtype="<f4").reshape(info["shape"])
++            raw = f.read(end - begin)
++            shape = info["shape"]
++            if dtype == "F32":
++                arr = np.frombuffer(raw, dtype="<f4").astype(np.float32, copy=True).reshape(shape)
++            elif dtype == "F16":
++                arr = np.frombuffer(raw, dtype="<f2").astype(np.float32).reshape(shape)
++            elif dtype == "BF16":
++                u32 = np.frombuffer(raw, dtype="<u2").astype(np.uint32) << 16
++                arr = u32.view(np.float32).reshape(shape)
++            else:
++                sys.exit(f"{path}: tensor {name} is {dtype}, expected F32, F16, or BF16")
++            result[name] = arr
+     return result
+ 
+ 
+@@ -137,9 +158,9 @@ def load_torch(path: Path) -> dict[str, np.ndarray]:
+             for key, value in obj.items():
+                 walk(value, f"{prefix}.{key}" if prefix else str(key))
+         elif isinstance(obj, torch.Tensor):
+-            if obj.dtype != torch.float32:
+-                sys.exit(f"{path}: tensor {prefix} is {obj.dtype}, expected float32")
+-            flat[prefix] = obj.detach().contiguous().numpy()
++            if obj.dtype not in (torch.float32, torch.float16, torch.bfloat16):
++                sys.exit(f"{path}: tensor {prefix} is {obj.dtype}, expected float32, float16, or bfloat16")
++            flat[prefix] = obj.detach().to(torch.float32).contiguous().numpy()
+         else:
+             sys.exit(f"{path}: unexpected entry {prefix} of type {type(obj).__name__}")
+ 
+@@ -219,12 +240,22 @@ def write_sidecar(indexer: Indexer, outfile: Path, args: argparse.Namespace, sou
+         writer.add_string("qsa.source.repo", args.source_repo)
+     writer.add_string("qsa.source.sha256", source_sha256)
+ 
++    out_qtype = {
++        "f32":  gguf.GGMLQuantizationType.F32,
++        "f16":  gguf.GGMLQuantizationType.F16,
++        "q8_0": gguf.GGMLQuantizationType.Q8_0,
++    }[args.outtype]
++
+     for il in indexer.layers:
+         for suffix, _ in TRAINING_TENSORS.values():
+             name = tensor_name(il, suffix)
+             data = indexer.tensors[name]
+             assert data.dtype == np.float32
+-            writer.add_tensor(name, data)
++            if data.ndim == 2 and out_qtype != gguf.GGMLQuantizationType.F32:
++                qdata = gguf.quants.quantize(data, out_qtype)
++                writer.add_tensor(name, qdata, raw_dtype=out_qtype)
++            else:
++                writer.add_tensor(name, data)
+ 
+     writer.write_header_to_file()
+     writer.write_kv_data_to_file()
+@@ -236,6 +267,8 @@ def main() -> None:
+     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+     parser.add_argument("input", type=Path, help="merged QSA .gguf, or training indexer .safetensors / .pt")
+     parser.add_argument("--outfile", type=Path, required=True, help="sidecar GGUF to write")
++    parser.add_argument("--outtype", choices=("f32", "f16", "q8_0"), default="f32",
++                        help="storage type for 2D projection matrices; 1D norm weights stay F32 (default: %(default)s)")
+     parser.add_argument("--indexer-version", default="unspecified", help="stored as qsa.indexer.version")
+     parser.add_argument("--source-repo", help="stored as qsa.source.repo")
+     training = parser.add_argument_group("training weights only (a merged GGUF carries these)")
+diff --git a/docs/qsa-sidecar.md b/docs/qsa-sidecar.md
+index 124cc101d..46eca6b34 100644
+--- a/docs/qsa-sidecar.md
++++ b/docs/qsa-sidecar.md
+@@ -1,126 +1,226 @@
+-# QSA indexer sidecar
++# QSA Indexer & DFly2 Sidecars
+ 
+-Qwen3.8-27B-QSA is the dense Qwen3.8-27B plus a small indexer on its 16 attention layers. The indexer scores
+-blocks of 4 tokens, and each query attends to the best blocks (a budget of 2048 tokens) and to its own block,
+-instead of to the whole context. The other weights are those of the dense model.
++Qwen3.8-27B-QSA (`qwen35`: 48 Gated DeltaNet recurrent layers + 16 full-attention layers, plus an optional 65th
++NextN/MTP block `blk.64`) replaces dense long-context attention on its 16 full-attention trunk layers with
++**Qwen Sparse Attention (QSA)**. A lightweight MQA indexer scores 4-token blocks (`kpool = 4`), and each query
++attends only to the top 512 blocks (`top_k = 2048` tokens) plus its own current 4-token tail block, leaving all
++base trunk weights untouched.
+ 
+-The indexer can be shipped inside the model file ("merged"), or as a second, small GGUF file that is added to a
+-dense Qwen3.8-27B GGUF at load time. The model file stays untouched.
++The QSA indexer can either be embedded inside a merged GGUF or attached dynamically at load time to any unmodified
++dense Qwen3.8-27B GGUF as a small sidecar file (`--qsa-indexer`). For speculative decoding, the **DFly2** block
++drafter (`--spec-type draft-dfly2`) pairs directly with the target model's KV cache, paired-layer hidden states,
++and QSA selected block indices (`0 MiB` draft KV cache), optionally combining with the target's built-in 1-layer
++MTP head (`LLAMA_DFLY2_DMTP=1`).
+ 
+ ## Usage
+ 
++### QSA Indexer Sidecar
++
+ ```sh
+-llama-server -m Qwen3.8-27B-UD-Q4_K_M.gguf --qsa-indexer qsa-indexer-v2.gguf
++llama-server -m Qwen3.8-27B-UD-Q4_K_M.gguf --qsa-indexer qsa-indexer-v2.gguf -c 65536 -ctk q8_0 -ctv q8_0
+ ```
+ 
+-`--qsa-indexer FNAME` (environment variable `LLAMA_ARG_QSA_INDEXER`) works with every tool that takes the common
+-model arguments. Any quantization of Qwen3.8-27B should work, including split files, with or without the NextN/MTP
+-block. A merged QSA GGUF needs no argument.
++`--qsa-indexer FNAME` (or `LLAMA_ARG_QSA_INDEXER`) works across all tools that accept common model arguments
++(`llama-server`, `llama-cli`, `llama-perplexity`, `llama-mtmd-cli`, and `llama-bench`). Any quantization of dense
++Qwen3.8-27B works, including split GGUFs, with or without `blk.64` (`nextn_predict_layers`). A merged QSA GGUF
++needs no `--qsa-indexer` flag.
+ 
+-The log shows what was loaded:
++Load-time log lines confirm activation:
+ 
+ ```
+ sidecar_apply_qsa_indexer: QSA indexer v2: 16 layers, 4 heads x 128, block 4, budget 2048 tokens
+ load_arch_tensors: QSA on 16 layers, blocks of 4 tokens, budget 2048 tokens
+ ```
+ 
+-Programs using the C API pass a NULL-terminated list of paths in `llama_model_params::sidecar_paths`.
++### Speculative Decoding with DFly2 & DMTP
++
++```sh
++# Standalone DFly2 sidecar drafter (0 MiB draft KV, shares target KV + QSA Top-K indices)
++llama-server \
++  -m Qwen3.8-27B-UD-Q4_K_M.gguf \
++  --qsa-indexer qsa-indexer-v2.gguf \
++  --spec-type draft-dfly2 \
++  -md dfly2-qwen38-27b-q8_0.gguf \
++  --draft-max 3 --draft-p-min 0 \
++  -c 40960 -ctk q8_0 -ctv q8_0 -np 1
++
++# Optional DMTP hybrid mode (built-in blk.64 MTP predicts slot 1 + DFly2 predicts slots 2..N)
++LLAMA_DFLY2_DMTP=1 llama-server \
++  -m Qwen3.8-27B-UD-Q4_K_M.gguf \
++  --qsa-indexer qsa-indexer-v2.gguf \
++  --spec-type draft-dfly2 \
++  -md dfly2-qwen38-27b-q8_0.gguf \
++  --draft-max 3 --draft-p-min 0 \
++  -c 40960 -ctk q8_0 -ctv q8_0 -np 1
++```
++
++- **`--spec-type draft-dfly2`**: Runs the 4-layer (`LLM_ARCH_DFLY2`, `gamma = 6`) block drafter (`memory == nullptr`,
++  `0 MiB` draft KV cache). DFly2 reads the target model's token embeddings (`tok_embd`), LM head (`output`, subsetted
++  to the 48k draft vocabulary `d2t` at load time), paired trunk layer inputs (`layer_inp_dev`), and per-layer QSA
++  selected cell indices (`t_qsa_sel`) directly from `ctx_other`, attending over the target's live KV cache (`F16` or
++  Hadamard-rotated `q8_0`) without duplicating KV memory. An online 2-regime (`T <= 4` / `T >= 5`) cost controller
++  truncates low-confidence tail draft slots dynamically.
++- **`LLAMA_DFLY2_DMTP=1` (DMTP hybrid)**: Automatically enables `llama_model_params::load_mtp` when paired with
++  `--spec-type draft-dfly2`, creates an internal `LLAMA_CONTEXT_TYPE_MTP` context (`q8_0` KV when Flash Attention is
++  enabled on the target context, automatically falling back to `f16` KV when `-fa off`), uses the built-in 1-layer MTP
++  head (`blk.64`) to draft slot 1 via GPU greedy argmax, and conditions DFly2 slots `2..N` on MTP's slot-1 token via
++  `llama_dfly2_set_slot1_token`.
+ 
+-## Making a sidecar
++## Making Sidecars
++
++### QSA Indexer Sidecar (`convert_qsa_indexer_to_gguf.py`)
+ 
+ ```sh
+-# from a merged QSA GGUF: the indexer tensors are copied byte for byte
+-python convert_qsa_indexer_to_gguf.py Qwen3.8-27B-QSA-Q4_K_M.gguf --outfile qsa-indexer-v2.gguf --indexer-version v2
++# From a merged QSA GGUF (F32 byte-for-byte copy by default, or quantized 2D projections via --outtype)
++python3 convert_qsa_indexer_to_gguf.py Qwen3.8-27B-QSA-Q4_K_M.gguf \
++  --outfile qsa-indexer-v2.gguf --indexer-version v2
++
++# Quantize 2D projections (q_proj.weight, k_proj.weight) to F16 (~108 MB) or Q8_0 (~57 MB); 1D norms stay F32
++python3 convert_qsa_indexer_to_gguf.py qsa_indexers.safetensors \
++  --outfile qsa-indexer-v2-q8_0.gguf --outtype q8_0 --indexer-version v2
+ 
+-# from the training weights (.safetensors, or .pt, which needs torch)
+-python convert_qsa_indexer_to_gguf.py qsa_indexers.pt --outfile qsa-indexer-v2.gguf --indexer-version v2
++# From training checkpoints (.safetensors or .pt in F32, F16, or BF16)
++python3 convert_qsa_indexer_to_gguf.py qsa_indexers.pt \
++  --outfile qsa-indexer-v2.gguf --outtype f32 --indexer-version v2
+ ```
+ 
+-The training weights store the three norms zero centered. The converter stores `1 + weight`, computed in F32.
+-Both routes give bit-identical tensors for the same indexer. For training weights the target model is described
+-by `--arch`, `--n-layer-trunk`, `--top-k` and `--block-size`; the defaults are those of Qwen3.8-27B-QSA.
++Training checkpoints store zero-centered RMSNorm weights (`w`), which the converter folds as `1 + float32(w)` in F32
++(never in 16-bit precision). `--outtype` (`f32`, `f16`, or `q8_0`, default `f32`) quantizes only the 2D projection
++matrices (`q_proj.weight`, `k_proj.weight`) via `gguf.quants.quantize` while keeping all 1D norm tensors in `F32`.
++
++To strip an embedded indexer from a merged QSA GGUF back into a clean dense base GGUF for sidecar testing:
+ 
+-## Format
++```sh
++# Keep blk.64 (do NOT pass --drop-nextn if you plan to use --spec-type draft-mtp or LLAMA_DFLY2_DMTP=1)
++python3 scripts/qsa-strip-indexer.py Qwen3.8-27B-QSA-Q4_K_M.gguf base-exact.gguf
++```
+ 
+-A sidecar is a GGUF adapter file.
++> **Important**: Passing `--drop-nextn` to `scripts/qsa-strip-indexer.py` strips the 65th NextN/MTP block (`blk.64`),
++> which disables both `--spec-type draft-mtp` and `LLAMA_DFLY2_DMTP=1`. Omit `--drop-nextn` whenever MTP or DMTP is
++> needed.
++
++### DFly2 Drafter GGUF (`convert_dfly2_to_gguf.py`)
++
++```sh
++python3 convert_dfly2_to_gguf.py /path/to/best.safetensors \
++  --draft-vocab /path/to/draft_vocab_48k_v2.txt \
++  --outfile dfly2-bf16.gguf --outtype bf16
++
++llama-quantize dfly2-bf16.gguf dfly2-q8_0.gguf Q8_0
++```
++
++## QSA Sidecar Format & Load-Time Checks
++
++A QSA indexer sidecar is a GGUF adapter file:
+ 
+ | key | type | Qwen3.8-27B-QSA |
+ |---|---|---|
+ | `general.type` | string | `adapter` |
+ | `adapter.type` | string | `qsa_indexer` |
+-| `qwen35.attention.indexer.head_count` | u32 | 4 |
+-| `qwen35.attention.indexer.key_length` | u32 | 128 |
+-| `qwen35.attention.indexer.top_k` | u32 | 2048 (tokens) |
+-| `qsa.block_size` | u32 | 4 |
+-| `qsa.layers` | u32 or i32 array | 3, 7, ..., 63 |
++| `qwen35.attention.indexer.head_count` | u32 | `4` |
++| `qwen35.attention.indexer.key_length` | u32 | `128` |
++| `qwen35.attention.indexer.top_k` | u32 | `2048` (tokens) |
++| `qsa.block_size` | u32 | `4` |
++| `qsa.layers` | u32 or i32 array | `3, 7, ..., 63` (16 full-attention layers) |
+ | `qsa.target.architecture` | string | `qwen35` |
+-| `qsa.target.embedding_length` | u32 | 5120 |
+-| `qsa.target.n_layer_trunk` | u32 | 64 |
++| `qsa.target.embedding_length` | u32 | `5120` |
++| `qsa.target.n_layer_trunk` | u32 | `64` |
+ | `qsa.indexer.version` | string, optional | e.g. `v2` |
+-| `qsa.source.repo`, `qsa.source.sha256` | string, optional | where the weights came from |
+-
+-Five F32 tensors for each layer `L` in `qsa.layers`:
+-
+-| tensor | shape (GGUF order) | use |
++| `qsa.source.repo`, `qsa.source.sha256` | string, optional | provenance metadata |
++
++Each layer `L` in `qsa.layers` carries five tensors:
++
++| tensor | shape (GGUF order) | allowed types | use |
++|---|---|---|---|
++| `blk.L.indexer.q_proj.weight` | `5120, 512` (`4 * 128`) | `F32`, `F16`, `BF16`, `Q8_0` | 4-head query projection |
++| `blk.L.indexer.k_proj.weight` | `5120, 128` | `F32`, `F16`, `BF16`, `Q8_0` | single-head key projection |
++| `blk.L.indexer.q_norm.weight` | `128` | `F32` only | RMSNorm of each query head |
++| `blk.L.indexer.k_norm.pre_weight` | `128` | `F32` only | RMSNorm of each token key before pooling |
++| `blk.L.indexer.k_norm.weight` | `128` | `F32` only | RMSNorm of each pooled 4-token block key |
++
++Loading fails cleanly with an error if:
++- `general.type != "adapter"` or `adapter.type != "qsa_indexer"`;
++- the base model already carries QSA indexer tensors or `*.attention.indexer.*` / `compress_ratios` metadata;
++- `qsa.target.*` does not match the target model's architecture, `embedding_length`, or trunk layer count
++  (`block_count - nextn_predict_layers`);
++- any layer in `qsa.layers` is duplicated, outside the trunk, or recurrent (non-attention);
++- any tensor is missing, unexpected, wrong-shaped, or uses an unsupported type (1D norms must be `F32`; 2D projections
++  accept `F32`, `F16`, `BF16`, or `Q8_0`).
++
++## Computation & Universal `ggml` Accelerations
++
++For each token key: `k = rms_norm(k_proj(h), k_norm.pre_weight)`. Every completed 4-token block averages its four token
++keys, applies `rms_norm(..., k_norm.weight)`, and applies partial M-RoPE at the block's first token position. A 4-head
++query `q = rope(rms_norm(q_proj(h), q_norm.weight))` scores each completed block via `sum_h relu(q_h . k_blk)` (with
++F32 accumulation) and selects the top 512 blocks (`2048` tokens) plus the query's own 4-token block (`n_sel <= 2052`).
++The indexer key cache stays `F32` regardless of `-ctk` (`16 KiB` per KV cell across 16 layers: `256 MiB` at 16k, `640 MiB`
++at 40k, `2 GiB` at 128k).
++
++All QSA and DFly2 speedups use strictly universal `ggml` operations (zero GPU-specific custom CUDA kernels):
++
++1. **Single-token decode `kv_rows` (`n_tokens == 1`)**: When Flash Attention is active and `n_kv > 2304`
++   (`GGML_PAD(n_sel, 256)`), `build_qsa_sel` passes the `2304` selected cell indices directly to
++   `ggml_flash_attn_ext_rows` instead of materializing and scanning a `[n_kv, 1]` mask. This eliminates full-context
++   KV scans on **all** backends supporting `ggml_flash_attn_ext_rows` (including NVIDIA Volta `sm_70`, Turing+, CPU,
++   and Vulkan), outperforming dense decode at `32k`–`64k+`.
++2. **Multi-token verify Top-K union gather (`T = 2..8`, single active stream)**: On long contexts (`n_kv >= 3 * n_union`),
++   speculative verification compacts the `[n_kv, T]` QSA selection into a static union of `n_union` KV cells
++   (`3072` for `T <= 4`, `3584` for `T = 5..8` by default) using Horner priority weights `2^(T - 1 - t)` so token 0's
++   verified prefix cells are never dropped. Where batch `kv_rows` is supported on the device it passes `kv_union_rows`
++   directly; elsewhere (such as Volta `sm_70`) it gathers `K` and `V` once via `ggml_get_rows` and casts the compact
++   `n_union` slice to `F16` before Flash Attention.
++3. **GPU backend greedy verify (`ggml_argmax`)**: In `llama-server`, pure greedy speculative requests automatically
++   evaluate `ggml_argmax` on the GPU and transfer only compact token IDs instead of full 248k-vocab float logits per
++   verify token.
++
++## Runtime Environment Variables
++
++| Variable | Default | Effect |
+ |---|---|---|
+-| `blk.L.indexer.q_proj.weight` | 5120, 4·128 | query projection |
+-| `blk.L.indexer.k_proj.weight` | 5120, 128 | key projection |
+-| `blk.L.indexer.q_norm.weight` | 128 | RMS norm of each query head |
+-| `blk.L.indexer.k_norm.pre_weight` | 128 | RMS norm of each token key |
+-| `blk.L.indexer.k_norm.weight` | 128 | RMS norm of each pooled block key |
+-
+-## What is checked at load time
+-
+-The load fails with a message when:
+-
+-- the file is not a GGUF with `general.type = adapter` and `adapter.type = qsa_indexer`
+-- the model already has an indexer (tensors or `*.attention.indexer.*` / `compress_ratios` keys), so a merged
+-  model takes no sidecar
+-- the architecture, embedding length or number of trunk layers (`block_count` minus `nextn_predict_layers`) of
+-  the model differ from `qsa.target.*`
+-- a layer in `qsa.layers` is repeated, outside the trunk, or has no attention in the model
+-- a tensor is missing, unexpected, not F32 or has the wrong shape
+-
+-Nothing checks that the sidecar belongs to the weights of the model: a sidecar trained for one model loads into
+-any model with the same shape. Only the keys listed above are taken from the sidecar.
+-
+-## Computation
+-
+-For each token key: `k = rms_norm(k_proj(h), k_norm.pre_weight)`. The 4 keys of a complete block are averaged,
+-RMS normalized with `k_norm.weight` and rotated (partial RoPE) at the position of the first token of the block.
+-A query `q = rope(rms_norm(q_proj(h), q_norm))` with 4 heads scores a block with the sum over heads of
+-`relu(q·k) / sqrt(128)`. It attends to the 512 best of the blocks it has completely seen, plus the tokens of its
+-own block up to itself.
+-
+-Indexer weights, keys, scores and the top-k selection are F32, and the indexer matmuls accumulate in F32. The
+-indexer key cache is F32 whatever `--cache-type-k` says: 16 KiB per cell (256 MiB at 16k, 2 GiB at 128k),
+-allocated in addition to the attention cache. Only existing ggml operations are used.
+-
+-## Limitations
+-
+-- The NextN/MTP block attends densely.
+-- Image, video and other embedding input: tokens at or after the first embedding input of their sequence attend
+-  densely to the whole context. Tokens decoded before it used QSA; the PyTorch reference instead runs such a
+-  request densely from its first token. The two agree whenever at most 2051 tokens come before the first embedding
+-  input, since every block then fits the budget and QSA attends to all of them. Removing the embedding input from
+-  the sequence brings QSA back.
+-- Only `qwen35` reads `qsa_indexer` sidecars for now (the 27B). The loader part is generic, an architecture
+-  needs to create the indexer tensors and use them.
+-- With `--spec-type` and a separate draft model, the sidecar applies to the main model only. With `draft-mtp` the
+-  rejected draft tokens are rolled back exactly, but as with dense attention the verification batches change the
+-  rounding of the logits, so a greedy completion can differ from the non-speculative one where two tokens are
+-  close. The block selection is discrete, which can turn such rounding differences into larger logit differences.
+-- `llama-bench` accepts `--qsa-indexer FNAME` (and `LLAMA_ARG_QSA_INDEXER`). Pass `--qsa-indexer "",qsa-indexer-v2.gguf` to compare dense and QSA in one run.
+-- Speed: attention reads only the selected cells where the backend's flash attention gathers the finite cells of
+-  a sparse mask (CUDA on Turing and newer for long contexts, among others). Elsewhere, e.g. CUDA on Volta, the
+-  selection is applied as a mask over the whole context, so QSA saves no attention time and the indexer makes
+-  token generation a few percent slower than dense.
+-- Partial removal of a sequence follows the rules of hybrid models (the recurrent layers need a checkpoint),
+-  QSA adds no restriction.
+-- `llama-quantize` does not take sidecars by design: the indexer is always kept in F32 and is never quantized.
+-  Quantize the dense base model first, then pass `--qsa-indexer` at inference time.
++| `LLAMA_ARG_QSA_INDEXER` | *(unset)* | Path to QSA indexer sidecar GGUF (equivalent to `--qsa-indexer`; comma-separated list supported in `llama-bench`). |
++| `LLAMA_KV_ROWS_DISABLE` | `0` | Set to `1` (any non-zero integer) to disable `ggml_flash_attn_ext_rows` (`kv_rows`) and fall back to full-mask attention (`0` keeps `kv_rows` enabled). |
++| `LLAMA_QSA_UNION_VERIFY` | `1` | Set to `0` to disable multi-token (`T = 2..8`) Top-K union KV compaction during speculative verification. |
++| `LLAMA_QSA_UNION_K` | `0` (auto) | Override union gather capacity `n_union` (padded to a multiple of 256 when `>= n_sel`; `0` auto-selects `3072` for `T <= 4` and `3584` for `T = 5..8`). |
++| `LLAMA_SPEC_BACKEND_GREEDY` | `1` | Set to `0` to disable automatic GPU backend `ggml_argmax` sampling on pure greedy speculative requests in `llama-server`. |
++| `LLAMA_SPEC_ADAPTIVE` | `1` | Set to `0` to disable the online speculative cost-controller adaptive slot truncation (active by default for `draft-dfly2`). |
++| `LLAMA_SPEC_ADAPTIVE_MTP` | `0` | Set to `1` to opt into cost-controller slot truncation for standalone `draft-mtp` (disabled by default since MTP's high acceptance favors fixed `n_max`). |
++| `LLAMA_DFLY2_DMTP` | `0` | Set to `1` with `--spec-type draft-dfly2` to enable DMTP hybrid drafting (built-in `blk.64` MTP drafts slot 1; DFly2 drafts slots `2..N`). |
++| `LLAMA_DFLY2_HEAD_Q4K` | `0` | Set to `1` to requantize `Q6_K`/`F16`/`BF16` target LM head rows to `Q4_K` inside DFly2's 48k draft head at load time (`-32%` draft head bandwidth; target verify stays 100% lossless). |
++
++## C API (`include/llama.h`)
++
++- `llama_model_params::sidecar_paths`: `NULL`-terminated `const char * const *` array of sidecar GGUF paths loaded
++  into the model at `llama_model_load_from_file` / `llama_model_load_from_splits` time.
++- `llama_set_output_qsa_sel(ctx, lid, value)`: Enable/disable exporting `[n_sel, n_tokens]` (`int32_t`, `-1` for
++  inactive/duplicate slots) QSA selected KV cell indices on trunk attention layer `lid` for a paired DFly2 context.
++- `llama_dfly2_set_step(ctx, seq_id, pos_anchor, anchor_tok, h_prev_row, qsa_sel_row)`: Configure per-round DFly2
++  drafting inputs on `ctx` (paired via `llama_context_params::ctx_other = ctx_tgt`) and reset any prior DMTP slot-1
++  override to `LLAMA_TOKEN_NULL`.
++- `llama_dfly2_set_slot1_token(ctx, slot1_tok)`: Optional DMTP override called **after** `llama_dfly2_set_step` to
++  supply an externally drafted slot-1 token (`LLAMA_TOKEN_NULL` disables; when set, DFly2 skips slot-1 correction and
++  conditions slots `2..n_draft` on `slot1_tok`).
++- `llama_model_dfly2_paired_layers(model, out, max_n)`: Query the number (and indices) of target trunk layers paired
++  with a `LLM_ARCH_DFLY2` draft model (`0` if `model` is not a DFly2 model).
++- `llama_get_flash_attn_type(ctx)`: Query whether Flash Attention is active (`LLAMA_FLASH_ATTN_TYPE_ENABLED` or
++  `LLAMA_FLASH_ATTN_TYPE_DISABLED`) on an initialized `llama_context`.
++
++## Limitations & Benchmarking Notes
++
++- The NextN/MTP block (`blk.64`) attends densely.
++- Multimodal embedding inputs (`llama-mtmd-cli` / vision): tokens at or after the first embedding batch of a sequence
++  route to dense causal attention; earlier text tokens in that sequence used QSA (agreeing bit-for-bit with the PyTorch
++  reference whenever `<= 2051` text tokens precede the embedding).
++- Only `qwen35` currently consumes `qsa_indexer` sidecars and exports `t_qsa_sel` for `draft-dfly2`.
++- Multi-token union gather (`LLAMA_QSA_UNION_VERIFY=1`) and single-token `kv_rows` apply to single-sequence active
++  batches (`-np 1` recommended for maximum long-context speculative throughput).
++- `llama-bench` supports `--qsa-indexer "",qsa-indexer-v2.gguf` (including `-d` depth sweeps across multiple sidecar
++  files, invalidating cached KV/kpool state whenever the model or `--qsa-indexer` changes).
++- `llama-quantize` is run on the dense base model (or on `dfly2-bf16.gguf`); QSA indexer sidecars are produced and
++  optionally quantized (`--outtype {f32,f16,q8_0}`) directly by `convert_qsa_indexer_to_gguf.py`.
+ 
+ ## Testing
+ 
+-`tests/test-qsa-sidecar` checks the loader and the QSA path on a tiny random model. `scripts/qsa-strip-indexer.py`
+-makes a dense base model from a merged QSA GGUF, to compare the two ways of loading on real weights.
++- `tests/test-qsa-sidecar` validates sidecar GGUF loading, rejection checks, and QSA vs merged-GGUF equivalence on a
++  synthetic model.
++- `scripts/qsa-strip-indexer.py` strips embedded QSA tensors/metadata from a merged GGUF to verify bit-exact parity
++  between merged and sidecar loading on real weights.
+diff --git a/include/llama.h b/include/llama.h
+index 48b85e672..8e8f918cb 100644
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -594,9 +594,10 @@ extern "C" {
+     LLAMA_API uint32_t llama_n_seq_max  (const struct llama_context * ctx);
+     LLAMA_API uint32_t llama_n_rs_seq   (const struct llama_context * ctx);
+ 
+-    LLAMA_API const struct llama_model * llama_get_model   (const struct llama_context * ctx);
+-    LLAMA_API           llama_memory_t   llama_get_memory  (const struct llama_context * ctx);
+-    LLAMA_API  enum llama_pooling_type   llama_pooling_type(const struct llama_context * ctx); // TODO: rename to llama_get_pooling_type
++    LLAMA_API const struct llama_model * llama_get_model          (const struct llama_context * ctx);
++    LLAMA_API           llama_memory_t   llama_get_memory         (const struct llama_context * ctx);
++    LLAMA_API  enum llama_pooling_type   llama_pooling_type       (const struct llama_context * ctx); // TODO: rename to llama_get_pooling_type
++    LLAMA_API  enum llama_flash_attn_type llama_get_flash_attn_type(const struct llama_context * ctx);
+ 
+     LLAMA_API const struct llama_vocab * llama_model_get_vocab(const struct llama_model * model);
+     LLAMA_API enum llama_rope_type       llama_model_rope_type(const struct llama_model * model);
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 118855ec5..5d674cd2f 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -365,10 +365,11 @@ llama_context::llama_context(
+ 
+     // resolved after flash attention, see resolve_fused_ops()
+     {
+-        cparams.fused_kv_rows = false;
++        cparams.fused_kv_rows       = false;
++        cparams.fused_kv_rows_batch = false;
+ 
+-        const char * LLAMA_KV_ROWS_DISABLE = getenv("LLAMA_KV_ROWS_DISABLE");
+-        if (!LLAMA_KV_ROWS_DISABLE) {
++        const char * env_kvr_dis = getenv("LLAMA_KV_ROWS_DISABLE");
++        if (!env_kvr_dis || std::atoi(env_kvr_dis) == 0) {
+             cparams.auto_fkvr = cparams.kv_unified || (hparams.indexer_kpool_own_block && params.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT);
+         } else {
+             LLAMA_LOG_INFO("%s: LLAMA_KV_ROWS_DISABLE set, disabling kv_rows\n", __func__);
+@@ -667,10 +668,12 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
+         }
+ 
+         bool device_mismatch = false;
++        bool found_op        = false;
+         for (const auto & node : get_gf_res_reserve()->get_fused_nodes()) {
+             if (node.op != probe.op) {
+                 continue;
+             }
++            found_op = true;
+ 
+             GGML_ASSERT(node.il >= 0);
+ 
+@@ -693,9 +696,13 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
+             }
+         }
+ 
+-        if (device_mismatch) {
++        if (device_mismatch || !found_op) {
+             enabled = false;
+-            LLAMA_LOG_WARN("%s: %s not supported, set to disabled\n", func, probe.name);
++            if (device_mismatch) {
++                LLAMA_LOG_WARN("%s: %s not supported, set to disabled\n", func, probe.name);
++            } else {
++                LLAMA_LOG_DEBUG("%s: %s probe emitted no matching nodes, set to disabled\n", func, probe.name);
++            }
+         } else {
+             enabled = true;
+             LLAMA_LOG_INFO("%s: %s enabled\n", func, probe.name);
+@@ -1539,6 +1546,7 @@ void llama_context::dfly2_set_step(llama_seq_id seq_id, llama_pos pos_anchor, ll
+     dfly2_anchor_tok  = anchor_tok;
+     dfly2_h_prev_row  = h_prev_row;
+     dfly2_qsa_sel_row = qsa_sel_row;
++    dfly2_slot1_tok   = LLAMA_TOKEN_NULL;
+ }
+ 
+ void llama_context::dfly2_set_slot1_token(llama_token slot1_tok) {
+@@ -1568,7 +1576,8 @@ void llama_context::dfly2_init_lm_head() {
+     ggml_backend_tensor_get(m_dft.d2t, d2t_host.data(), 0, (size_t) n_vocab_dft * sizeof(int32_t));
+ 
+     // Optionally requantize Q6_K/F16/BF16 draft LM head to Q4_K once at load (-32% bandwidth per draft slot;
+-    // target verify guarantees 100% lossless output distribution). Set LLAMA_DFLY2_HEAD_Q4K=0 to disable.
++    // target verify guarantees 100% lossless output distribution).
++    // Set LLAMA_DFLY2_HEAD_Q4K=1 to enable load-time Q4_K requantization (default: 0).
+     const char * env_q4k = std::getenv("LLAMA_DFLY2_HEAD_Q4K");
+     const bool use_q4k_head = (env_q4k && std::atoi(env_q4k) != 0)
+         && (out_type == GGML_TYPE_Q6_K || out_type == GGML_TYPE_F16 || out_type == GGML_TYPE_BF16)
+@@ -2333,6 +2342,18 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
+ 
+     n_outputs = n_outputs_all;
+ 
++    // ordering for the layer input device buffer (e.g. LLM_ARCH_DFLY2 reads ctx_other->layer_inp_dev via encode())
++    llama_context * inject_src     = (model.arch == LLM_ARCH_DFLY2) ? cparams.ctx_other : nullptr;
++    ggml_backend_t  inject_backend = nullptr;
++    if (inject_src) {
++        inject_backend = inject_src->ev_layer_inp_written ? backend_from_dev(inject_src->layer_inp_dev_dev) : nullptr;
++        if (inject_backend) {
++            ggml_backend_event_synchronize(inject_src->ev_layer_inp_written.get());
++        } else {
++            inject_src->synchronize();
++        }
++    }
++
+     const auto causal_attn_org = cparams.causal_attn;
+ 
+     // always use non-causal attention for encoder graphs
+@@ -2436,6 +2457,15 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
+         ggml_backend_tensor_get_async(backend_h, t_h_nextn, embd_nextn.data, 0, n_outputs*n_embd*sizeof(float));
+     }
+ 
++    if (inject_src) {
++        if (inject_backend) {
++            ggml_backend_event_record(inject_src->ev_layer_inp_read.get(), inject_backend);
++            inject_src->ev_layer_inp_read_recorded = true;
++        } else {
++            synchronize();
++        }
++    }
++
+     // TODO: hacky solution
+     if (model.arch == LLM_ARCH_T5 && t_embd) {
+         //cross.t_embd = t_embd;
+@@ -5124,6 +5154,13 @@ enum llama_pooling_type llama_pooling_type(const llama_context * ctx) {
+     return ctx->pooling_type();
+ }
+ 
++enum llama_flash_attn_type llama_get_flash_attn_type(const llama_context * ctx) {
++    if (!ctx) {
++        return LLAMA_FLASH_ATTN_TYPE_DISABLED;
++    }
++    return ctx->get_cparams().flash_attn ? LLAMA_FLASH_ATTN_TYPE_ENABLED : LLAMA_FLASH_ATTN_TYPE_DISABLED;
++}
++
+ void llama_attach_threadpool(
+             llama_context * ctx,
+         ggml_threadpool_t   threadpool,
+@@ -5236,6 +5273,9 @@ void llama_set_embeddings_layer_inp_dev(llama_context * ctx, bool value) {
+ }
+ 
+ void llama_set_output_qsa_sel(llama_context * ctx, uint32_t lid, bool value) {
++    if (!ctx) {
++        return;
++    }
+     ctx->set_output_qsa_sel(lid, value);
+ }
+ 
+@@ -5246,12 +5286,18 @@ void llama_dfly2_set_step(
+         llama_token     anchor_tok,
+         int32_t         h_prev_row,
+         int32_t         qsa_sel_row) {
++    if (!ctx) {
++        return;
++    }
+     ctx->dfly2_set_step(seq_id, pos_anchor, anchor_tok, h_prev_row, qsa_sel_row);
+ }
+ 
+ void llama_dfly2_set_slot1_token(
+         llama_context * ctx,
+         llama_token     slot1_tok) {
++    if (!ctx) {
++        return;
++    }
+     ctx->dfly2_set_slot1_token(slot1_tok);
+ }
+ 
+diff --git a/src/llama-cparams.h b/src/llama-cparams.h
+index 1f2051021..4e4283fc7 100644
+--- a/src/llama-cparams.h
++++ b/src/llama-cparams.h
+@@ -47,7 +47,7 @@ struct llama_cparams {
+     bool fused_top_k_mask;   // use fused top-k sparse attention mask
+     bool auto_ftkm;
+     bool fused_kv_rows;
+-    bool fused_kv_rows_batch;      // unified cache: attend to the cells of each sequence only (ggml_flash_attn_ext_rows)
++    bool fused_kv_rows_batch = false; // unified cache: attend to the cells of each sequence only (ggml_flash_attn_ext_rows)
+     bool auto_fkvr;
+     bool no_perf;
+     bool op_offload;
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index 48ab0bb39..7c1f311a8 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -566,7 +566,7 @@ void llm_graph_input_cls::set_input(const llama_ubatch * ubatch) {
+ void llm_graph_input_rs::set_input(const llama_ubatch * ubatch) {
+     const int64_t n_rs = mctx->get_n_rs();
+ 
+-    if (s_copy) {
++    if (s_copy && s_copy->buffer) {
+         GGML_ASSERT(ggml_backend_buffer_is_host(s_copy->buffer));
+         int32_t * data = (int32_t *) s_copy->data;
+ 
+@@ -580,7 +580,7 @@ void llm_graph_input_rs::set_input(const llama_ubatch * ubatch) {
+ }
+ 
+ void llm_graph_input_rs::set_input_rep(const llama_memory_recurrent_context * mctx, const llama_ubatch * ubatch) {
+-    if (!has_rep) {
++    if (!has_rep || !rep_n->buffer || !rep_cols->buffer) {
+         return;
+     }
+ 
+@@ -1316,7 +1316,7 @@ void llm_graph_input_mem_hybrid::set_input(const llama_ubatch * ubatch) {
+ 
+     const int64_t n_rs = mctx->get_recr()->get_n_rs();
+ 
+-    if (inp_rs->s_copy) {
++    if (inp_rs->s_copy && inp_rs->s_copy->buffer) {
+         GGML_ASSERT(ggml_backend_buffer_is_host(inp_rs->s_copy->buffer));
+         int32_t * data = (int32_t *) inp_rs->s_copy->data;
+ 
+@@ -1365,7 +1365,7 @@ void llm_graph_input_mem_hybrid_k::set_input(const llama_ubatch * ubatch) {
+ 
+     const int64_t n_rs = mctx->get_recr()->get_n_rs();
+ 
+-    if (inp_rs->s_copy) {
++    if (inp_rs->s_copy && inp_rs->s_copy->buffer) {
+         GGML_ASSERT(ggml_backend_buffer_is_host(inp_rs->s_copy->buffer));
+         int32_t * data = (int32_t *) inp_rs->s_copy->data;
+ 
+@@ -1425,7 +1425,7 @@ void llm_graph_input_mem_hybrid_iswa::set_input(const llama_ubatch * ubatch) {
+ 
+     const int64_t n_rs = mctx->get_recr()->get_n_rs();
+ 
+-    if (inp_rs->s_copy) {
++    if (inp_rs->s_copy && inp_rs->s_copy->buffer) {
+         GGML_ASSERT(ggml_backend_buffer_is_host(inp_rs->s_copy->buffer));
+         int32_t * data = (int32_t *) inp_rs->s_copy->data;
+ 
+@@ -1507,7 +1507,7 @@ void llm_graph_input_mem_hybrid_iswa_rel::set_input(const llama_ubatch * ubatch)
+ 
+     const int64_t n_rs = mctx->get_recr()->get_n_rs();
+ 
+-    if (inp_rs->s_copy) {
++    if (inp_rs->s_copy && inp_rs->s_copy->buffer) {
+         GGML_ASSERT(ggml_backend_buffer_is_host(inp_rs->s_copy->buffer));
+         int32_t * data = (int32_t *) inp_rs->s_copy->data;
+ 
+diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
+index d75a18334..263af9e83 100644
+--- a/src/llama-kv-cache.cpp
++++ b/src/llama-kv-cache.cpp
+@@ -345,7 +345,7 @@ llama_kv_cache::llama_kv_cache(
+     }
+ 
+     LLAMA_LOG_INFO("%s: n_rot_k = %u, n_embd_head_k_all = %d\n", __func__, n_rot_k, n_embd_head_k_all);
+-    LLAMA_LOG_INFO("%s: n_rot_v = %u, n_embd_head_k_all = %d\n", __func__, n_rot_v, n_embd_head_v_all);
++    LLAMA_LOG_INFO("%s: n_rot_v = %u, n_embd_head_v_all = %d\n", __func__, n_rot_v, n_embd_head_v_all);
+ 
+     // pre-compute the haramard matrices and keep them in host memory
+     if (n_rot_k || n_rot_v) {
+diff --git a/src/models/qsa.cpp b/src/models/qsa.cpp
+index 91254af45..9fe9634f9 100644
+--- a/src/models/qsa.cpp
++++ b/src/models/qsa.cpp
+@@ -68,7 +68,7 @@ public:
+     ggml_tensor * k_idxs        = nullptr; // I64 [n_tokens]
+     ggml_tensor * pool_cells    = nullptr; // I32 [n_pool]         cell caching each block's pooled key
+     ggml_tensor * pool_idxs     = nullptr; // I32 [kpool, n_pool]  member cells per block, n_kv sentinel for the padded blocks
+-    ggml_tensor * pool_mask     = nullptr; // F16 [n_pool, n_tokens]
++    ggml_tensor * pool_mask     = nullptr; // F32 or F16 [n_pool, n_tokens]
+     ggml_tensor * tail_idxs     = nullptr; // I32 [n_tail, n_tokens]
+     ggml_tensor * new_pool_idxs = nullptr; // I32 [kpool, n_new]   members of the blocks to re-pool this ubatch
+     ggml_tensor * new_pool_flat = nullptr; // I32 [kpool*n_new]    view of new_pool_idxs, shared by the QSA layers
+@@ -306,6 +306,7 @@ ggml_tensor * llm_build_qsa_base::build_qsa_sel(
+             ggml_tensor * sel_top_f = ggml_cast(ctx0, sel_top, GGML_TYPE_F32);
+             ggml_tensor * eq0       = ggml_clamp(ctx0,
+                     ggml_scale_bias(ctx0, ggml_abs(ctx0, ggml_sub(ctx0, sel_top_f, tail0)), -1.0f, 1.0f), 0.0f, 1.0f);
++            eq0                     = ggml_mul(ctx0, eq0, live_pool);
+             ggml_tensor * not_dup   = ggml_scale_bias(ctx0, ggml_clamp(ctx0, ggml_sum_rows(ctx0, eq0), 0.0f, 1.0f), -1.0f, 1.0f);
+             live_tail = ggml_mul(ctx0, live_tail, not_dup);
+         }
+@@ -354,12 +355,13 @@ ggml_tensor * llm_build_qsa_base::build_qsa_sel(
+         ggml_tensor * tail_f    = ggml_cast(ctx0, tail, GGML_TYPE_F32);
+         ggml_tensor * live_tail = ggml_clamp(ctx0, ggml_scale_bias(ctx0, tail_f, -1.0f, (float) n_kv), 0.0f, 1.0f);
+ 
+-        // If the query's own block completed at this step and was also picked by top_k,
++        // If the query's own block completed at this step and was also picked by a live top_k slot,
+         // suppress the duplicate tail entries so those cells are not double-counted in softmax.
+         ggml_tensor * tail0     = ggml_view_1d(ctx0, tail_f, 1, 0);
+         ggml_tensor * sel_top_f = ggml_cast(ctx0, sel_top, GGML_TYPE_F32);
+         ggml_tensor * eq0       = ggml_clamp(ctx0,
+                 ggml_scale_bias(ctx0, ggml_abs(ctx0, ggml_sub(ctx0, sel_top_f, tail0)), -1.0f, 1.0f), 0.0f, 1.0f);
++        eq0                     = ggml_mul(ctx0, eq0, live_pool);
+         ggml_tensor * not_dup   = ggml_scale_bias(ctx0, ggml_clamp(ctx0, ggml_sum_rows(ctx0, eq0), 0.0f, 1.0f), -1.0f, 1.0f);
+         live_tail = ggml_mul(ctx0, live_tail, not_dup);
+ 
+@@ -432,7 +434,7 @@ ggml_tensor * llm_build_qsa_base::build_qsa_sel(
+             return sel;
+         }
+ 
+-        // Horner accumulation gives exact token-0 priority weights 2^(T-1-t) with fewer scale ops
++        // Horner accumulation assigns lexicographic priority weights 2^(T-1-t) (highest weight on token 0)
+         ggml_tensor * sel_f32 = ggml_cast(ctx0, sel, GGML_TYPE_F32); // [n_kv, n_tokens]
+         ggml_tensor * live_f  = ggml_clamp(ctx0, ggml_scale_bias(ctx0, sel_f32, 1.0f, 1.0f), 0.0f, 1.0f);
+         ggml_tensor * u       = ggml_view_1d(ctx0, live_f, inp_kpool->n_kv, 0);
+diff --git a/src/models/qwen35.cpp b/src/models/qwen35.cpp
+index 5a1ac17be..cb1175c85 100644
+--- a/src/models/qwen35.cpp
++++ b/src/models/qwen35.cpp
+@@ -637,8 +637,8 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
+     const int64_t n_embd_head = hparams.n_embd_head_v();
+     GGML_ASSERT(n_embd_head == hparams.n_embd_head_k());
+ 
+-    // hparams.n_layer includes both main model layers and MTP layers. The MTP
+-    // layer is stored immediately after the main layers in model.layers[].
++    // hparams.n_layer_all includes both main model layers and MTP layers, while hparams.n_layer()
++    // is the main trunk layer count; the MTP layer is stored at model.layers[hparams.n_layer()].
+     const int il = hparams.n_layer();
+     const auto & layer = model.layers[il];
+ 
+diff --git a/tests/test-llama-archs.cpp b/tests/test-llama-archs.cpp
+index 479b5d284..2a0bd5ea2 100644
+--- a/tests/test-llama-archs.cpp
++++ b/tests/test-llama-archs.cpp
+@@ -1370,7 +1370,7 @@ static int save_models(const std::string & arch_filter, const size_t seed, const
+         if (!arch_matches(arch_filter, arch)) {
+             continue;
+         }
+-        if (arch == LLM_ARCH_EAGLE3 || arch == LLM_ARCH_DFLASH || arch == LLM_ARCH_GEMMA4_ASSISTANT) {
++        if (arch == LLM_ARCH_EAGLE3 || arch == LLM_ARCH_DFLASH || arch == LLM_ARCH_GEMMA4_ASSISTANT || arch == LLM_ARCH_DFLY2) {
+             continue;
+         }
+         for (bool moe : {false, true}) {
+@@ -1527,7 +1527,7 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
+         if (!arch_matches(arch_filter, arch)) {
+             continue;
+         }
+-        if (arch == LLM_ARCH_EAGLE3 || arch == LLM_ARCH_DFLASH || arch == LLM_ARCH_GEMMA4_ASSISTANT) {
++        if (arch == LLM_ARCH_EAGLE3 || arch == LLM_ARCH_DFLASH || arch == LLM_ARCH_GEMMA4_ASSISTANT || arch == LLM_ARCH_DFLY2) {
+             continue;
+         }
+ 
+@@ -1877,7 +1877,7 @@ static int test_kv_shift(const std::string & arch_filter, const size_t seed, con
+         if (arch == LLM_ARCH_UNKNOWN || !arch_matches(arch_filter, arch) || !arch_supported(arch)) {
+             continue;
+         }
+-        if (arch == LLM_ARCH_EAGLE3 || arch == LLM_ARCH_DFLASH || arch == LLM_ARCH_GEMMA4_ASSISTANT) {
++        if (arch == LLM_ARCH_EAGLE3 || arch == LLM_ARCH_DFLASH || arch == LLM_ARCH_GEMMA4_ASSISTANT || arch == LLM_ARCH_DFLY2) {
+             continue;
+         }
+         const bool encode = arch == LLM_ARCH_T5 || arch == LLM_ARCH_DREAM || arch == LLM_ARCH_LLADA || arch == LLM_ARCH_LLADA_MOE || arch == LLM_ARCH_RND1;
+diff --git a/tools/llama-bench/llama-bench.cpp b/tools/llama-bench/llama-bench.cpp
+index 61de79fbf..4af018f58 100644
+--- a/tools/llama-bench/llama-bench.cpp
++++ b/tools/llama-bench/llama-bench.cpp
+@@ -1480,6 +1480,7 @@ struct test {
+     const std::string        cpu_info;
+     const std::string        gpu_info;
+     std::string              model_filename;
++    std::string              qsa_indexer;
+     std::string              model_type;
+     uint64_t                 model_size;
+     uint64_t                 model_n_params;
+@@ -1519,6 +1520,7 @@ struct test {
+         gpu_info(get_gpu_info()) {
+ 
+         model_filename = inst.model;
++        qsa_indexer    = inst.qsa_indexer;
+         char buf[128];
+         llama_model_desc(lmodel, buf, sizeof(buf));
+         model_type     = buf;
+@@ -1601,7 +1603,7 @@ struct test {
+     static const std::vector<std::string> & get_fields() {
+         static const std::vector<std::string> fields = {
+             "build_commit",   "build_number",   "cpu_info",      "gpu_info",       "backends",
+-            "model_filename", "model_type",     "model_size",    "model_n_params", "n_batch",
++            "model_filename", "qsa_indexer",    "model_type",    "model_size",     "model_n_params", "n_batch",
+             "n_ubatch",       "n_threads",      "cpu_mask",      "cpu_strict",     "poll",
+             "type_k",         "type_v",         "n_gpu_layers",  "n_cpu_moe",      "split_mode",
+             "main_gpu",       "no_kv_offload",  "flash_attn",    "devices",        "tensor_split",
+@@ -1680,6 +1682,7 @@ struct test {
+                                             gpu_info,
+                                             get_backend(),
+                                             model_filename,
++                                            qsa_indexer,
+                                             model_type,
+                                             std::to_string(model_size),
+                                             std::to_string(model_n_params),
+@@ -1963,6 +1966,9 @@ struct markdown_printer : public printer {
+     void print_header(const cmd_params & params) override {
+         // select fields to print
+         fields.emplace_back("model");
++        if (params.qsa_indexer.size() > 1 || params.qsa_indexer != cmd_params_defaults.qsa_indexer) {
++            fields.emplace_back("qsa_indexer");
++        }
+         fields.emplace_back("size");
+         fields.emplace_back("params");
+         fields.emplace_back("backend");
+@@ -2163,9 +2169,16 @@ struct sql_printer : public printer {
+ };
+ 
+ struct ctx_state {
+-    int depth = 0; // in tokens
++    int         depth = 0; // in tokens
++    std::string qsa_indexer;
+ 
+     std::vector<uint8_t> buf; // the llama_context state buffer
++
++    void clear() {
++        depth = 0;
++        qsa_indexer.clear();
++        buf.clear();
++    }
+ };
+ 
+ static bool test_prompt(llama_context * ctx, int n_prompt, int n_batch, int n_threads) {
+@@ -2341,6 +2354,7 @@ int llama_bench(int argc, char ** argv) {
+                 llama_model_free(lmodel);
+                 lmodel    = nullptr;
+                 prev_inst = nullptr;
++                cstate.clear();
+             }
+ 
+             // use default n_gpu_layers and n_ctx so common_fit_params can adjust them
+@@ -2369,6 +2383,7 @@ int llama_bench(int argc, char ** argv) {
+             if (lmodel) {
+                 llama_model_free(lmodel);
+             }
++            cstate.clear();
+ 
+             lmodel = llama_model_load_from_file(inst.model.c_str(), mparams);
+             if (lmodel == NULL) {
+@@ -2464,7 +2479,7 @@ int llama_bench(int argc, char ** argv) {
+             llama_memory_clear(llama_get_memory(ctx), false);
+ 
+             if (t.n_depth > 0) {
+-                bool is_cached = t.n_depth == cstate.depth;
++                bool is_cached = t.n_depth == cstate.depth && inst.qsa_indexer == cstate.qsa_indexer;
+ 
+                 if (is_cached) {
+                     // if previously we have computed at this depth, just restore the state
+@@ -2489,7 +2504,8 @@ int llama_bench(int argc, char ** argv) {
+                     }
+ 
+                     // store the context state for reuse in later runs
+-                    cstate.depth = t.n_depth;
++                    cstate.depth       = t.n_depth;
++                    cstate.qsa_indexer = inst.qsa_indexer;
+                     cstate.buf.resize(llama_state_seq_get_size(ctx, 0));
+                     llama_state_seq_get_data(ctx, cstate.buf.data(), cstate.buf.size(), 0);
+                 } else {
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 687d511b3..13ee9dd78 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -2060,13 +2060,21 @@ private:
+             const char * env_bg = std::getenv("LLAMA_SPEC_BACKEND_GREEDY");
+             const bool allow_auto_greedy = (!env_bg || std::atoi(env_bg) != 0);
+             const auto & sp = task.params.sampling;
++            const bool has_non_greedy_sampler = std::any_of(
++                sp.samplers.begin(), sp.samplers.end(),
++                [](common_sampler_type t) {
++                    return t == COMMON_SAMPLER_TYPE_ADAPTIVE_P || t == COMMON_SAMPLER_TYPE_INFILL;
++                });
+             const bool pure_greedy =
+                 sp.temp <= 0.0f &&
+                 sp.dynatemp_range == 0.0f &&
+                 sp.n_probs == 0 &&
+                 sp.grammar.empty() &&
++                !sp.grammar_lazy &&
+                 sp.logit_bias.empty() &&
+                 sp.reasoning_budget_tokens < 0 &&
++                !sp.reasoning_control &&
++                !has_non_greedy_sampler &&
+                 sp.mirostat == 0 &&
+                 sp.penalty_repeat == 1.0f &&
+                 sp.penalty_freq == 0.0f &&
+@@ -2079,6 +2087,7 @@ private:
+ 
+             // For pure greedy backend sampling, strip redundant top_k/top_p/min_p filters so GPU runs a single ggml_argmax
+             auto sp_eff = task.params.sampling;
++            sp_eff.backend_sampling = use_backend_sampling;
+             if (use_backend_sampling && pure_greedy && !need_pre_sample_logits && task.type != SERVER_TASK_TYPE_TTS) {
+                 sp_eff.samplers.clear();
+             }
+@@ -2091,6 +2100,9 @@ private:
+                 return false;
+             }
+ 
++            // Sync in case common_sampler_init disabled backend_sampling (e.g. grammar or rbudget active)
++            use_backend_sampling = sp_eff.backend_sampling;
++
+             // TODO: getting pre sampling logits is not yet supported with backend sampling
+             use_backend_sampling &= !need_pre_sample_logits;
+ 
+@@ -4688,7 +4700,7 @@ private:
+ 
+         // TODO @ngxson : dft model may have different n_embd than the tgt model, so we check & reject if that's the case
+         // this case is not currently used by any models, but may need to be supported in the future
+-        if (spec && batch.has_embd()) {
++        if (spec && model_dft && batch.has_embd()) {
+             if (llama_model_n_embd_inp(model_dft) != llama_model_n_embd_inp(model_tgt)) {
+                 SRV_ERR("%s", "unsupported batch.has_embd + spec case\n");
+                 throw std::runtime_error("unsupported batch.has_embd + spec case");
+-- 
+2.43.0
+

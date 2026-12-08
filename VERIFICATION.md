@@ -1,12 +1,21 @@
-# Verification (2026-12-07)
+# Verification (2026-12-08, Patches `0001`–`0020`)
+
+Upstream base: [`ggml-org/llama.cpp` `b13004` (`a105b1924`)](https://github.com/ggml-org/llama.cpp/commit/a105b1924) (strictly universal `ggml` ops, zero GPU-specific CUDA kernels). Applying `patches/0001-*.patch` through `patches/0020-*.patch` via `git am` also creates `docs/qsa-sidecar.md`, `convert_qsa_indexer_to_gguf.py` (`--outtype {f32,f16,q8_0}`), `convert_dfly2_to_gguf.py`, and `scripts/qsa-strip-indexer.py` inside the patched `llama.cpp` tree.
 
 Models used:
 
-- **merged**: unsloth Qwen3.8-27B-GGUF UD-Q4_K_M (revision `4ca72078`) with the 80 QSA v2 indexer tensors grafted in.
-- **exact base**: the merged GGUF with the indexer stripped by `scripts/qsa-strip-indexer.py`. It has exactly the same weights as merged.
-- **another revision**: unsloth UD-Q4_K_M from a different revision (sha256 `1bce504d…`), used to check that the sidecar works on a different quantized file.
+- **`base-exact.gguf`** *(also referred to as `exact base` in §1–§4)*: unmerged dense `Qwen3.8-27B` `UD-Q4_K_M` (`qwen35` architecture: 48 Gated DeltaNet recurrent layers + 16 QSA full-attention layers, plus `blk.64`—the 65th GGUF block containing the built-in 1L Multi-Token Prediction / MTP head) produced by stripping the 80 QSA v2 indexer tensors from **`merged`** with `scripts/qsa-strip-indexer.py` **without `--drop-nextn`** (passing `--drop-nextn` removes `blk.64` and must be omitted when using Built-in MTP or DMTP). Unmerged dense GGUFs from [`unsloth/Qwen3.8-27B-GGUF`](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF) work directly as `-m` with `--qsa-indexer`.
+- **`merged`**: [`higa2515/Qwen3.8-27B-QSA-GGUF`](https://huggingface.co/higa2515/Qwen3.8-27B-QSA-GGUF) (`UD-Q4_K_M`, derived from [`higa2515/Qwen3.8-27B-QSA-BF16`](https://huggingface.co/higa2515/Qwen3.8-27B-QSA-BF16) and [`unsloth/Qwen3.8-27B-GGUF`](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF) revision `4ca72078`) with the 80 QSA v2 indexer tensors grafted in; has bit-identical trunk weights to `base-exact.gguf`.
+- **`another revision`**: [`unsloth/Qwen3.8-27B-GGUF`](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF) `UD-Q4_K_M` from an independent revision (`sha256 1bce504d…`), verifying sidecar portability across separately quantized dense base GGUFs.
+- **Sidecars** ([`higa2515/Qwen3.8-27B-QSA-DFly2-GGUF`](https://huggingface.co/higa2515/Qwen3.8-27B-QSA-DFly2-GGUF)): QSA v2 indexer (`qsa-indexer-v2.gguf` `F32` 201 MB, `qsa-indexer-v2-f16.gguf` `F16` 101 MB, `qsa-indexer-v2-q8_0.gguf` `Q8_0` 55.7 MB; trained via [`kuraneko1/qsa-indexer-forge`](https://github.com/kuraneko1/qsa-indexer-forge) for [arXiv:2608.30320](https://arxiv.org/abs/2608.30320)) and DFly2 Step 3100 drafter (`dfly2-p6c-Q4_K_M.gguf` 1.20 GiB / `Q8_0` 2.18 GiB / `BF16` 4.10 GiB from [`higa2515/Qwen3.8-27B-QSA-DFly2`](https://huggingface.co/higa2515/Qwen3.8-27B-QSA-DFly2), trained via [`kuraneko1/qsa-dfly2`](https://github.com/kuraneko1/qsa-dfly2) on [`Qwen/Qwen3.8-27B`](https://huggingface.co/Qwen/Qwen3.8-27B) for [arXiv:2611.34776](https://arxiv.org/abs/2611.34776)).
 
-GPUs: RTX 4070 12 GB (sm_89, 27B partially offloaded) and V100 32 GB (sm_70, fully offloaded).
+Terminology & CLI notes:
+
+- **`tau`**: mean tokens generated per target verification round (`1 + mean accepted draft tokens`, maximum `n_max + 1`).
+- **`DMTP`** ([arXiv:2611.37561](https://arxiv.org/abs/2611.37561)): opt-in DFly2 + MTP hybrid (`LLAMA_DFLY2_DMTP=1`) where `blk.64` MTP drafts slot 1 and DFly2 drafts slots `2..N`, directly sharing target KV (`F16` or Hadamard-rotated `q8_0`) and reusing target QSA Top-K block indices (`0 MiB` DFly2 KV + `68 MiB` 1L MTP KV @ 32k `q8_0`).
+- **`-np 1`**: single active sequence slot so single-token `kv_rows` decode and multi-token (`T=2..8`) QSA Top-K union verification remain active on every step without multi-slot KV partitioning.
+
+GPUs: RTX 4070 12 GB (sm_89, 27B partially offloaded) and dual Tesla V100 32 GB (sm_70, fully offloaded).
 
 ## 1. Base + sidecar vs merged: pass
 
@@ -46,11 +55,11 @@ Rollback is bit-exact on both checkpoint and RS (`n_rs_seq=3`) paths. Occasional
 
 | model | ctx | chunks | PPL dense | PPL QSA | PPL ratio | mean KLD | same top-1 |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| exact base + sidecar (4070) | 16k | 2 | 5.505 | 5.276 | 0.958 | 0.0445 | 96.12% |
-| merged (4070) | 16k | 2 | 5.505 | 5.276 | 0.958 | 0.0445 | 96.12% |
-| another revision + sidecar (V100) | 16k | 2 | 5.181 | 5.053 | 0.975 | 0.0216 | 97.05% |
-| another revision + sidecar (V100) | 32k | 1 | 6.003 | 6.010 | 1.001 | 0.0054 | 96.94% |
-| exact base + sidecar (V100 GPU 0) | 32k | 1 | 6.026 | 6.023 | 0.999 | 0.0058 | 96.58% |
+| `base-exact.gguf` + sidecar (4070) | 16k | 2 | 5.505 | 5.276 | 0.958 | 0.0445 | 96.12% |
+| `merged` (4070) | 16k | 2 | 5.505 | 5.276 | 0.958 | 0.0445 | 96.12% |
+| `another revision` + sidecar (V100) | 16k | 2 | 5.181 | 5.053 | 0.975 | 0.0216 | 97.05% |
+| `another revision` + sidecar (V100) | 32k | 1 | 6.003 | 6.010 | 1.001 | 0.0054 | 96.94% |
+| `base-exact.gguf` + sidecar (V100 GPU 0) | 32k | 1 | 6.026 | 6.023 | 0.999 | 0.0058 | 96.58% |
 
 ### Long-context Recall Grid (V100 32 GB GPU 0, `-c 131072 -ctk q8_0 -ctv q8_0 -fa on`, WikiText haystack)
 
@@ -62,7 +71,7 @@ Passkey extraction across 3 depths (10%, 50%, 90%) × 3 context lengths (`32,301
 | 64k (`63,769` tok) | **PASS / PASS** | **PASS / PASS** | **PASS / PASS** | 102.8–104.7 s | 100.2–101.5 s |
 | 120k (`117,369` tok) | **PASS / PASS** | **PASS / PASS** | **PASS / PASS** | 239.7–240.7 s | 231.9–232.9 s |
 
-**9/9 (100%) PASS** for both `base-exact + qsa-indexer-v2.gguf` and dense (`24.0 GiB` VRAM on V100).
+**9/9 (100%) PASS** for both `base-exact.gguf + qsa-indexer-v2.gguf` and dense (`24.0 GiB` VRAM on V100).
 
 ### Multimodal (`llama-mtmd-cli`, V100 GPU 0, `mmproj-F16.gguf`)
 
@@ -207,3 +216,20 @@ Verified on Tesla V100-PCIE-32GB GPU 0 (`base-exact.gguf` + `qsa-indexer-v2-q8_0
 | `s4` | 21 | `14.3%` | `14.3%` | `9.5%` | `23.8%` | `23.8%` | `57.1%` | `52.4%` | `33.3%` / `4.8%` |
 
 - Clean `git am` of all 19 patches (`0001`–`0019`) verified on fresh upstream `llama.cpp` `b13004` (`a105b1924`).
+
+## Patch `0020` — Edge-Case Safety Guards, Indexer `--outtype` & V100 Regression Check (2026-12-08)
+
+- **Universal `ggml` & C++ hardening (`a2dad0a2f` on top of `0f6981f03`, zero GPU-specific CUDA kernels)**:
+  - `src/models/qsa.cpp`: multiplied `eq0` by `live_pool` before `ggml_sum_rows` in both `output_qsa_sel` and single-token `kv_rows` branches of `build_qsa_sel` so dead `-INF` pools never suppress `live_tail` on partial tail blocks.
+  - `src/llama-cparams.h` & `src/llama-context.cpp`: initialized `fused_kv_rows_batch = false`, fixed `LLAMA_KV_ROWS_DISABLE=0` parsing, tracked `found_op` in `resolve_fused_ops()` (preventing false-positive `fused_kv_rows_batch = true` on Volta `sm_70` when `n_seq_max >= 2`), replicated `ev_layer_inp_written` / `ev_layer_inp_read` synchronization in `llama_context::encode()` for `LLM_ARCH_DFLY2`, added null guards to `llama_set_output_qsa_sel` / `llama_dfly2_set_step` / `llama_dfly2_set_slot1_token`, reset `dfly2_slot1_tok = LLAMA_TOKEN_NULL` in `dfly2_set_step()`, and added `llama_get_flash_attn_type(ctx)`.
+  - `src/llama-graph.cpp`, `tools/server/server-context.cpp`, `common/speculative.cpp`, `tools/llama-bench/llama-bench.cpp`, `tests/test-llama-archs.cpp`: guarded unallocated `s_copy->buffer` / `rep_*->buffer` when `n_rs_seq == 0`, guarded `model_dft != nullptr` on `batch.has_embd()`, excluded `reasoning_control` / `grammar_lazy` / `ADAPTIVE_P` / `INFILL` from `pure_greedy` and synced `sp_eff.backend_sampling`, cleared MTP `pending_h` at `pos = 0`, added DMTP `-fa off` `F16` KV fallback and skipped EOG short-circuit `on_draft_done`, invalidated `llama-bench` `cstate` across model reloads and `--qsa-indexer` sweeps, and added `LLM_ARCH_DFLY2` to `test-llama-archs` drafter skip lists.
+  - `convert_qsa_indexer_to_gguf.py` & `docs/qsa-sidecar.md`: added `--outtype {f32,f16,q8_0}` (quantizing 2D `q_proj`/`k_proj` via `gguf.quants.quantize` while keeping 1D norms folded `1 + w` in `F32`, accepting `F32`/`F16`/`BF16` `.safetensors`/`.pt` inputs) and updated in-tree documentation for Patches `0005`–`0020`.
+- **Unit & converter verification**:
+  - `convert_qsa_indexer_to_gguf.py`: verified BF16 `.safetensors` conversion across `--outtype f32`, `f16`, and `q8_0` (2D projections quantized, 1D norms exact `F32`).
+  - `test-qsa-sidecar` (`sm_89` RTX 4070 & `sm_70` V100): **OK** (all positive parity checks + 8 negative load-time rejection checks passed).
+  - `test-llama-archs -a "^(dfly2|qwen35)$"` (`sm_89` & `sm_70`): **all 3 test(s) passed** (`V100` `NMSE 2.19e-08`, mixed batch `1.13e-08`).
+- **Z170 V100 32GB regression check (`CUDA_VISIBLE_DEVICES=1`, `Tesla PG500-216` V100 32GB with HBM2 ECC enabled; `base-exact.gguf` + `qsa-indexer-v2-q8_0.gguf` + `dfly2-p6c-Q4_K_M.gguf`, `-ngl 99 -np 1 -ngld 99 -fa 1`)**:
+  - **8k DFly2 `n_max=3`**: `math 59.64 t/s` (`tau = 2.91`, `168/244`), `code 47.17 t/s` (`tau = 2.19`, `139/261`), `ja 45.33 t/s` (`tau = 2.02`, `129/261`) → avg **`50.72 t/s`** (HBM2 ECC-on GPU 1 vs `57.49 t/s` on ECC-off GPU 0).
+  - **8k DMTP `n_max=3` (`LLAMA_DFLY2_DMTP=1`)**: `math 60.87 t/s` (`tau = 3.05`, `172/235`), `code 46.51 t/s` (`tau = 2.25`, `142/263`), `ja 47.30 t/s` (`tau = 2.19`, `139/247`) → avg **`51.56 t/s`** (`+0.84 t/s` over standalone DFly2 on ECC-on GPU 1).
+  - **27.4k DFly2 `n_max=3` (`-c 40960 -ctk q8_0 -ctv q8_0`, `prompt_n = 27,383`)**: **`44.22 t/s`** (`57.59 ms/rnd`, **`tau = 2.56`**, `117/193 = 60.6%` draft acceptance, `72/72` generation graphs reused), needle `AURORA-9421` **PASS** (`hit = True`).
+- **Clean 20-patch `git am` verification**: all 20 patches (`0001`–`0020`) apply cleanly with zero warnings onto detached [`ggml-org/llama.cpp` `b13004` (`a105b1924`)](https://github.com/ggml-org/llama.cpp/commit/a105b1924), yielding a worktree 100% byte-identical to `qsa-llama.cpp` `HEAD` (`a2dad0a2feb345d6f37e1a61a3c49f1360a40d38`).

@@ -1,7 +1,7 @@
 From 4d6e258a7dfb192f05e892a68e938e6f1d1e715e Mon Sep 17 00:00:00 2001
 From: kuraneko1 <98832587+kuraneko1@users.noreply.github.com>
 Date: Mon, 7 Dec 2026 05:17:46 +0900
-Subject: [PATCH 10/19] spec,qsa,dfly2 : GPU backend greedy verify, QSA union
+Subject: [PATCH 10/20] spec,qsa,dfly2 : GPU backend greedy verify, QSA union
  gather, 10-slot graph arenas, and DFly2 corr fusion
 
 ---
