@@ -1,7 +1,7 @@
 From 1dc85518fc1f2bbdf45c990e57157a02a41cb161 Mon Sep 17 00:00:00 2001
 From: kuraneko1 <98832587+kuraneko1@users.noreply.github.com>
 Date: Wed, 9 Dec 2026 03:58:35 +0900
-Subject: [PATCH 21/21] qsa/dfly2/spec/server: lossless verify union,
+Subject: [PATCH 21/22] qsa/dfly2/spec/server: lossless verify union,
  transposed-V stride, seq-safe DFly2 QSA rows, fused probe fixes, DMTP state &
  restore, sampler/graph-slot guards
 

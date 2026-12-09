@@ -1,7 +1,7 @@
 From a2dad0a2feb345d6f37e1a61a3c49f1360a40d38 Mon Sep 17 00:00:00 2001
 From: kuraneko1 <98832587+kuraneko1@users.noreply.github.com>
 Date: Tue, 8 Dec 2026 08:33:41 +0900
-Subject: [PATCH 20/21] qsa/dfly2/spec/docs: live_pool tail guard, fused probe
+Subject: [PATCH 20/22] qsa/dfly2/spec/docs: live_pool tail guard, fused probe
  & encode sync, greedy/DMTP/bench guards, indexer --outtype
 
 ---

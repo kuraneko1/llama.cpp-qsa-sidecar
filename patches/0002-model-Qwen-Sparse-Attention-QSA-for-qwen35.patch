@@ -1,7 +1,7 @@
 From 0f2017a0794b0aec563b8e7f092eee2f6b4c53e1 Mon Sep 17 00:00:00 2001
 From: kuraneko1 <98832587+kuraneko1@users.noreply.github.com>
 Date: Sat, 5 Dec 2026 17:54:15 +0900
-Subject: [PATCH 02/21] model : Qwen Sparse Attention (QSA) for qwen35
+Subject: [PATCH 02/22] model : Qwen Sparse Attention (QSA) for qwen35
 
 Qwen3.8-27B-QSA is the dense Qwen3.8-27B plus a small indexer on its 16
 attention layers. A qwen35 model that holds the indexer, merged into the

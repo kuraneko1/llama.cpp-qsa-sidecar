@@ -1,6 +1,6 @@
-# Verification (2026-12-09, Patches `0001`–`0021`)
+# Verification (2026-12-09, Patches `0001`–`0022`)
 
-Upstream base: [`ggml-org/llama.cpp` `b13004` (`a105b1924`)](https://github.com/ggml-org/llama.cpp/commit/a105b1924) (strictly universal `ggml` ops, zero GPU-specific CUDA kernels). Applying `patches/0001-*.patch` through `patches/0021-*.patch` via `git am` also creates `docs/qsa-sidecar.md`, `convert_qsa_indexer_to_gguf.py` (`--outtype {f32,f16,q8_0}`), `convert_dfly2_to_gguf.py`, and `scripts/qsa-strip-indexer.py` inside the patched `llama.cpp` tree.
+Upstream base: [`ggml-org/llama.cpp` `b13004` (`a105b1924`)](https://github.com/ggml-org/llama.cpp/commit/a105b1924) (strictly universal `ggml` ops, zero GPU-specific CUDA kernels). Applying `patches/0001-*.patch` through `patches/0022-*.patch` via `git am` also creates `docs/qsa-sidecar.md`, `convert_qsa_indexer_to_gguf.py` (`--outtype {f32,f16,q8_0}`), `convert_dfly2_to_gguf.py`, and `scripts/qsa-strip-indexer.py` inside the patched `llama.cpp` tree.
 
 Models used:
 
@@ -281,3 +281,27 @@ Tesla PG500-216 (V100 32GB, HBM2 ECC on), `CUDA_VISIBLE_DEVICES=1`, `base-exact.
 ### Clean 21-patch `git am`
 
 All 21 patches (`0001`–`0021`) apply cleanly onto detached `a105b1924`; the resulting tree (`4ca317f32b7a`) is byte-identical to `qsa-llama.cpp` `HEAD` (`1dc85518f`). Patches `0001`–`0020` changed only in their `[PATCH n/21]` subject line.
+
+## Patch `0022` — Contiguous `blk_k` Cache, Short-Context Bypass & `kv_rows` Fast Path (2026-12-09)
+
+Partial mitigation for [issue #34](https://github.com/kuraneko1/llama.cpp-qsa-sidecar/issues/34) (`src/` only: `src/llama-memory-hybrid-idx.h`, `src/llama-memory-hybrid-idx.cpp`, `src/models/qsa.cpp`; zero CUDA kernels):
+
+- **Short-context bypass (`n_kv <= indexer_top_k`)**: `build_qsa_sel` updates the pooled cache (`cpy_k` + `scatter_pooled`) and returns `nullptr` when `n_kv <= indexer_top_k` (and `!output_qsa_sel[il]`), so `qwen35` falls through to standard dense Flash Attention.
+- **Contiguous pooled-key cache (`blk_k`)**: allocates a per-layer contiguous `[idx_dim, blk_n_slots]` buffer on the same device buffer type as each QSA layer (`indexer_kpool_own_block` only). When `blk_contiguous` holds, `build_qsa_sel` reads pooled keys directly via `view_pooled_contiguous` off `scatter_pooled`'s return tensor instead of `gather_pooled` (falling back to `gather_pooled` when fragmented or multi-seq). Opt-in `LLAMA_QSA_BLK_F16=1` stores `blk_k` as `GGML_TYPE_F16` (default `GGML_TYPE_F32`).
+- **`kv_rows` fast path + 16-layer shared tensors**: exposes `all_top_live` in `llm_graph_input_kpool` (checked in `can_reuse`) to skip `top_score`, `live_pool`, and 2048-element `cast/mul/log` when all selected blocks are live, and shares `pzero`, `tail_f`, `live_tail`, `tail0`, `mask_top`, `pad_rows`, and `pad_mask` once per graph across all 16 QSA layers.
+
+### Tests & V100 `llama-bench` (Z170 GPU0, `0021` → `0022`)
+
+- **CPU `test-qsa-sidecar`**: default `F32` **PASS**, `LLAMA_QSA_BLK_F16=1` **PASS** (budget / rollback / state restore / embedding all 0 errors).
+- **CPU `test-llama-archs -a "^(dfly2|qwen35|qwen4exp)$"`**: **2/2 PASS** (`qwen35` NMSE `0.00e+00`, `qwen4exp` NMSE `0.00e+00`).
+- **GPU `test-qsa-sidecar` (V100 GPU0)**: **PASS**.
+- **V100 `llama-bench`** (Tesla V100-PCIE-32GB GPU0, ECC off, `Qwen3.8-27B-QSA-Unsloth-UD-Q4_K_M.gguf`, `-ngl 99 -fa 1 -p 0 -n 128 -d 512,8192,27383 -r 2`):
+
+| Context (`tg128`) | IKISUGI | llama.cpp dense | Patch `0021` | Patch `0022` (`F32`) | Patch `0022` (`LLAMA_QSA_BLK_F16=1`) |
+|---|---:|---:|---:|---:|---:|
+| `d512` (0.5k) | 40.97 (`24.41 ms`) | 41.49 (`24.10 ms`) | 38.61 (`25.90 ms`) | **40.19 ± 0.12** (`24.88 ms`) | 39.15 ± 1.41 (`25.54 ms`) |
+| `d8192` (8k) | 39.01 (`25.64 ms`) | 38.99 (`25.65 ms`) | 36.04 (`27.75 ms`) | **36.82 ± 0.13** (`27.16 ms`) | **36.95 ± 0.04** (`27.06 ms`) |
+| `d27383` (27k) | 38.73 (`25.82 ms`) | 34.26 (`29.19 ms`) | 34.88 (`28.67 ms`) | **36.17 ± 0.00** (`27.65 ms`) | **36.32 ± 0.07** (`27.53 ms`) |
+
+- Closes ~40% of the 27k gap to IKISUGI (`2.85 ms → 1.71 ms/tok`) and puts QSA cleanly **+6.0%** ahead of dense (`36.32` vs `34.26 t/s`) at 27k; `d512` overhead vs dense drops from `1.80 ms` to `0.78 ms/tok`.
+- Remaining ~`1.7 ms/tok` at 27k is CUDA-side fixed cost (`ggml_top_k` radix top-k, F32 `idx_q`/`idx_k` projection, score GEMM + remaining small `kv_rows` ops); issue #34 stays open for a future fused CUDA indexer kernel.

@@ -1,7 +1,7 @@
 From c6e1d0ef8d81057938674125b9c070cd2a2f230e Mon Sep 17 00:00:00 2001
 From: kuraneko1 <98832587+kuraneko1@users.noreply.github.com>
 Date: Mon, 7 Dec 2026 08:52:31 +0900
-Subject: [PATCH 13/21] sidecar/dfly2/common: allow F16/BF16/Q8_0 QSA indexer,
+Subject: [PATCH 13/22] sidecar/dfly2/common: allow F16/BF16/Q8_0 QSA indexer,
  3D batched DFly2 prob gather, rs_seq for simple/ngram
 
 ---

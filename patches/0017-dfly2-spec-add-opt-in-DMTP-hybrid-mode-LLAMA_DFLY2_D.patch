@@ -1,7 +1,7 @@
 From a49165958e6f55d0156ea1d73526bca1482ab2df Mon Sep 17 00:00:00 2001
 From: kuraneko1 <98832587+kuraneko1@users.noreply.github.com>
 Date: Mon, 7 Dec 2026 10:15:08 +0900
-Subject: [PATCH 17/21] dfly2/spec: add opt-in DMTP hybrid mode
+Subject: [PATCH 17/22] dfly2/spec: add opt-in DMTP hybrid mode
  (LLAMA_DFLY2_DMTP=1, MTP slot 1 + DFly2 slots 2..N)
 
 ---
