@@ -1,0 +1,195 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: kuraneko1 <kuraneko1@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 05:00:00 +0900
+Subject: [PATCH 25/25] qsa/cuda: 4x8 sparse MMA prefill, 64 MiB coalesced VMM growth, and skip output_qsa_sel on intermediate prefill chunks
+
+1. ggml-cuda fattn-mma-f16.cuh & fattn.cu: enable ncols1=4, ncols2=8 sparse
+   MMA for DKQ=DV=256 (matching QSA kpool=4 block alignment, cutting worst-case
+   sparse union size in half from 8*top_k to 4*top_k, and engaging sparse
+   prefill at >16k instead of >32k).
+2. ggml-cuda.cu: coalesce VMM pool growth to 64 MiB chunks when >256 MiB VRAM
+   headroom exists (with automatic fallback to base granularity on OOM),
+   eliminating repeated cuMemCreate/cuMemMap stalls during long-context prefill.
+3. src/models/qsa.cpp: skip output_qsa_sel tensor construction/D2H extraction
+   and allow short_dense bypass on intermediate prefill ubatches (n_outputs==0)
+   where DFly2 does not read selected indices.
+4. src/models/qwen35.cpp: allow LLAMA_QSA_INDEXER_FP32=0 opt-out while keeping
+   FP32 cuBLAS indexer default (Volta SM70 lacks Turing MMA lightning_indexer).
+---
+--- a/ggml/src/ggml-cuda/fattn-mma-f16.cuh
++++ b/ggml/src/ggml-cuda/fattn-mma-f16.cuh
+@@ -1838,6 +1838,7 @@
+     return (DKQ == 512 && DV == 512 && ncols1 == 1 && ncols2 == 8) ||
+            (DKQ == 576 && DV == 512 && ncols1 == 1 && ncols2 == 16) ||
+            (DKQ == 256 && DV == 256 && ncols1 == 1 && ncols2 == 8) ||
++           (DKQ == 256 && DV == 256 && ncols1 == 4 && ncols2 == 8) ||
+            (DKQ == 256 && DV == 256 && ncols1 == 8 && ncols2 == 8);
+ }
+ 
+--- a/ggml/src/ggml-cuda/fattn.cu
++++ b/ggml/src/ggml-cuda/fattn.cu
+@@ -117,8 +117,10 @@
+     const dim3 block_dim(256, 1, 1);
+     const ggml_cuda_kernel_launch_params launch_params(blocks_num, block_dim, 0, stream);
+     // the last group of queries is partial only if ncols1 does not divide n_queries
+-    GGML_ASSERT(ncols1 == 1 || ncols1 == 8);
+-    const auto kernel = ncols1 == 1       ? flash_attn_mask_to_sparse_indices<1, false> :
++    GGML_ASSERT(ncols1 == 1 || ncols1 == 4 || ncols1 == 8);
++    const auto kernel = ncols1 == 1        ? flash_attn_mask_to_sparse_indices<1, false> :
++                        ncols1 == 4        ? (n_queries % 4 != 0 ? flash_attn_mask_to_sparse_indices<4, true> :
++                                                                   flash_attn_mask_to_sparse_indices<4, false>) :
+                         n_queries % 8 != 0 ? flash_attn_mask_to_sparse_indices<8, true>  :
+                                              flash_attn_mask_to_sparse_indices<8, false>;
+     ggml_cuda_kernel_launch(kernel, launch_params,
+@@ -231,8 +233,15 @@
+ 
+ #if !defined(GGML_USE_MUSA)
+     if constexpr (ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(DKQ, DV, 1, ncols2)) {
+-        // a sparse variant at the full tile width gathers the union of its queries once, prefer it for large batches
++        // a sparse variant at the 32-col (4x8) or 64-col (8x8) tile width gathers the union of its queries once
++        constexpr bool has_mid_sparse  = ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(DKQ, DV, 32/ncols2, ncols2);
+         constexpr bool has_wide_sparse = ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(DKQ, DV, 64/ncols2, ncols2);
++        if constexpr (has_mid_sparse) {
++            if (Q->ne[1] > 16/ncols2 && ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, dst, 32/ncols2, ncols2)) {
++                ggml_cuda_flash_attn_ext_mma_f16_case<DKQ, DV, 32/ncols2, ncols2, type_K, type_V>(ctx, dst);
++                return;
++            }
++        }
+         if (!(has_wide_sparse && Q->ne[1] > 32/ncols2) && ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, dst, 1, ncols2)) {
+             ggml_cuda_flash_attn_ext_mma_f16_case<DKQ, DV, 1, ncols2, type_K, type_V>(ctx, dst);
+             return;
+@@ -306,9 +315,12 @@
+     if (cc == GGML_CUDA_CC_VOLTA || (amd_wmma_available(cc) && gqa_ratio % 2 == 0)) {
+         // When sparse MMA is available at ncols2=8 (e.g. DKQ=DV=256, gqa_ratio=6 on Volta),
+         // prefer ncols2=8 so prefill runs flash_attn_ext_f16<..., use_sparse=true> instead of dense O(L^2).
+-        if (cc == GGML_CUDA_CC_VOLTA && ncols2_max >= 8 && gqa_ratio > 4 && Q->ne[1] > 4 &&
+-                ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(int(Q->ne[0]), int(V->ne[0]), 8, 8) &&
+-                ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, dst, 8, 8)) {
++        if (cc == GGML_CUDA_CC_VOLTA && ncols2_max >= 8 && gqa_ratio > 4 && Q->ne[1] > 2 &&
++                ((ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(int(Q->ne[0]), int(V->ne[0]), 4, 8) &&
++                  ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, dst, 4, 8)) ||
++                 (Q->ne[1] > 4 &&
++                  ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(int(Q->ne[0]), int(V->ne[0]), 8, 8) &&
++                  ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, dst, 8, 8)))) {
+             return 8;
+         }
+         int ncols2 = 1;
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -707,7 +707,21 @@
+         if (size > avail) {
+             // round up to the next multiple of the granularity
+             size_t reserve_size = size - avail;
+-            reserve_size = granularity * ((reserve_size + granularity - 1) / granularity);
++            size_t grow_gran = granularity;
++            {
++                size_t free_mem = 0, total_mem = 0;
++                if (cudaMemGetInfo(&free_mem, &total_mem) == cudaSuccess &&
++                        free_mem > reserve_size + 256ULL * 1024 * 1024) {
++                    const size_t chunk_64m = 64ULL * 1024 * 1024;
++                    if (chunk_64m > grow_gran && pool_size + chunk_64m <= max_size) {
++                        grow_gran = chunk_64m;
++                    }
++                }
++            }
++            reserve_size = grow_gran * ((reserve_size + grow_gran - 1) / grow_gran);
++            if (pool_size + reserve_size > max_size) {
++                reserve_size = granularity * ((max_size - pool_size) / granularity);
++            }
+ 
+             // reserve virtual address space (if not already reserved)
+             if (pool_addr == 0) {
+@@ -731,7 +745,12 @@
+             prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+             prop.location.id = physical_device;
+             CUmemGenericAllocationHandle handle;
+-            CU_CHECK(cuMemCreate(&handle, reserve_size, &prop, 0));
++            CUresult create_err = cuMemCreate(&handle, reserve_size, &prop, 0);
++            if (create_err == CUDA_ERROR_OUT_OF_MEMORY && grow_gran > granularity) {
++                reserve_size = granularity * ((size - avail + granularity - 1) / granularity);
++                create_err = cuMemCreate(&handle, reserve_size, &prop, 0);
++            }
++            CU_CHECK(create_err);
+ 
+             // map at the end of the pool
+             CUdeviceptr start_ptr = (CUdeviceptr)((char *)(pool_addr) + pool_size);
+--- a/src/models/qsa.cpp
++++ b/src/models/qsa.cpp
+@@ -48,12 +48,15 @@
+         res &= blk_contiguous    == mctx->get_kpool_blk_contiguous();
+ 
+         bool any_output_qsa_sel_cur = false;
+-        for (bool v : params.cparams.output_qsa_sel) {
+-            if (v) {
+-                any_output_qsa_sel_cur = true;
+-                break;
++        if (params.n_outputs > 0) {
++            for (bool v : params.cparams.output_qsa_sel) {
++                if (v) {
++                    any_output_qsa_sel_cur = true;
++                    break;
++                }
+             }
+         }
++        res &= has_qsa_sel_out == any_output_qsa_sel_cur;
+         const bool all_short_dense_cur =
+                 own_block
+                 && (int64_t) idx->get_n_kv() <= (int64_t) (kpool * top_k_pools)
+@@ -129,6 +132,7 @@
+     bool     all_top_live    = false;
+     bool     single_seq_unq  = false;
+     bool     all_short_dense = false;
++    bool     has_qsa_sel_out = false;
+ };
+ 
+ llm_build_qsa_base::llm_graph_input_kpool * llm_build_qsa_base::build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb) {
+@@ -154,12 +158,15 @@
+     inp->single_seq_unq = (ubatch.n_seqs_unq == 1u);
+ 
+     bool any_output_qsa_sel = false;
+-    for (bool v : cparams.output_qsa_sel) {
+-        if (v) {
+-            any_output_qsa_sel = true;
+-            break;
++    if (n_outputs > 0) {
++        for (bool v : cparams.output_qsa_sel) {
++            if (v) {
++                any_output_qsa_sel = true;
++                break;
++            }
+         }
+     }
++    inp->has_qsa_sel_out = any_output_qsa_sel;
+     inp->all_short_dense =
+             hparams.indexer_kpool_own_block
+             && (int64_t) inp->n_kv <= (int64_t) hparams.indexer_top_k
+@@ -331,7 +338,7 @@
+     const bool short_dense =
+             hparams.indexer_kpool_own_block
+             && (int64_t) inp_kpool->n_kv <= (int64_t) hparams.indexer_top_k
+-            && (il < 0 || (size_t) il >= cparams.output_qsa_sel.size() || !cparams.output_qsa_sel[il]);
++            && (n_outputs == 0 || il < 0 || (size_t) il >= cparams.output_qsa_sel.size() || !cparams.output_qsa_sel[il]);
+     if (short_dense) {
+         inp_kpool->kv_rows       = nullptr;
+         inp_kpool->kv_union_rows = nullptr;
+@@ -369,7 +376,7 @@
+     cb(top_k, "indexer_top_k", il);
+ 
+     // Export selected cell indices [n_sel, n_tokens] (-1 for invalid/duplicate slots) when requested (e.g. DFly2 drafter).
+-    if (il >= 0 && (size_t) il < cparams.output_qsa_sel.size() && cparams.output_qsa_sel[il] && !inp_kpool->dense_pick) {
++    if (n_outputs > 0 && il >= 0 && (size_t) il < cparams.output_qsa_sel.size() && cparams.output_qsa_sel[il] && !inp_kpool->dense_pick) {
+         const int64_t n_kv = inp_kpool->n_kv;
+ 
+         ggml_tensor * sel_top = ggml_reshape_2d(ctx0,
+--- a/src/models/qwen35.cpp
++++ b/src/models/qwen35.cpp
+@@ -61,7 +61,8 @@
+             hparams.indexer_kpool_select_tail = true;
+             // as in the reference of Qwen3.8-27B-QSA
+             hparams.indexer_kpool_own_block   = true;
+-            hparams.indexer_fp32              = true;
++            const char * env_idx_f32 = std::getenv("LLAMA_QSA_INDEXER_FP32");
++            hparams.indexer_fp32              = !(env_idx_f32 && env_idx_f32[0] == '0');
+             hparams.indexer_mm_dense          = true;
+         }
+     }
