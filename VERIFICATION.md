@@ -305,4 +305,16 @@ Partial mitigation for [issue #34](https://github.com/kuraneko1/llama.cpp-qsa-si
 
 - Closes ~40% of the 27k gap to IKISUGI (`2.85 ms → 1.71 ms/tok`) and puts QSA cleanly **+6.0%** ahead of dense (`36.32` vs `34.26 t/s`) at 27k; `d512` overhead vs dense drops from `1.80 ms` to `0.78 ms/tok`.
 - Remaining ~`1.7 ms/tok` at 27k is CUDA-side fixed cost (`ggml_top_k` radix top-k, F32 `idx_q`/`idx_k` projection, score GEMM + remaining small `kv_rows` ops); issue #34 was closed as complete within the universal-`ggml`-ops scope of this distribution series.
-- **Audit hardening**: two-pass release-then-acquire in `kpool_layout_update()`, `blk_relocated` forced re-population on `!keep`, unified multi-seq `blk_n_slots` sizing + `n_new_g` free-slot clamp, and `single_seq_unq` check in `llm_graph_input_kpool::can_reuse()`.
+- **Audit hardening & `ggml_gallocr` leaf fix**: two-pass release-then-acquire in `kpool_layout_update()`, `blk_relocated` forced re-population on `!keep`, unified multi-seq `blk_n_slots` sizing + `n_new_g` free-slot clamp, `single_seq_unq` check in `llm_graph_input_kpool::can_reuse()`, and omitting unconsumed scoring input leafs (`pool_cells` under `blk_contiguous`, and `pool_cells`/`pool_idxs`/`pool_mask`/`tail_idxs`/`dense_*` under `all_short_dense`) with `nullptr`-safe `set_input_kpool` so `ggml_gallocr` never reuses stale offsets when `n_pool` grows.
+
+### V100 A/B with DFly2 / MTP / DMTP (Z170 GPU0, `0021` → `0022`)
+
+Tesla V100-PCIE-32GB GPU0, `base-exact.gguf` + `qsa-indexer-v2-q8_0.gguf` + `dfly2-p6c-Q4_K_M.gguf`, `-ngl 99 -np 1 -ngld 99 -fa 1`, greedy, 256 tokens (`8k`, avg of `code`/`math`/`ja`) / 192 tokens (`27.4k`, `-c 40960 -ctk q8_0 -ctv q8_0`, `prompt_n = 27,383`, needle `AURORA-9421` **PASS** in every long run):
+
+| Configuration | 8k avg t/s (`0021` → `0022`) | 27.4k t/s (`0021` → `0022`) | 27.4k ms/rnd (`0021` → `0022`) |
+|---|---:|---:|---:|
+| QSA baseline | 38.04 → **39.60** (`+4.1%`) | 33.61 → **34.57** (`+2.9%`) | 29.59 → **28.78** (`-0.81 ms`) |
+| DFly2 `n_max=3` | 57.18 → **58.31** (`+2.0%`) | 42.51 → 42.03 (`tau 2.46 → 2.43`) | 57.60 → **57.52** (`-0.08 ms`) |
+| DFly2 `n_max=6` | 54.94 → **55.72** (`+1.4%`) | 42.79 → **43.35** (`+1.3%`) | 64.69 → **63.85** (`-0.84 ms`) |
+| Built-in MTP `n_max=3` | 63.41 → **65.03** (`+2.6%`) | 49.83 → **50.25** (`+0.8%`) | 60.84 → **60.33** (`-0.51 ms`) |
+| DMTP `n_max=3` | 59.52 → **60.59** (`+1.8%`) | 43.12 → 43.01 (`tau 2.74`) | 63.28 → 63.44 |

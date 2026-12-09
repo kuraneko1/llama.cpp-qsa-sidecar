@@ -1,8 +1,8 @@
-From 9edee17f19576baa93781ef0fc44940fe598b6b5 Mon Sep 17 00:00:00 2001
+From 5018c1923b58986e7bd0fcce745ede8d29e6adfb Mon Sep 17 00:00:00 2001
 From: kuraneko1 <98832587+kuraneko1@users.noreply.github.com>
-Date: Wed, 9 Dec 2026 10:26:27 +0900
-Subject: [PATCH 22/22] qsa: contiguous blk_k cache, short-context bypass, kv_rows
- fast path & shared layer tensors
+Date: Wed, 9 Dec 2026 11:34:10 +0900
+Subject: [PATCH 22/22] qsa: contiguous blk_k cache, short-context bypass,
+ kv_rows fast path & shared layer tensors
 
 Partial mitigation for kuraneko1/llama.cpp-qsa-sidecar issue #34
 (pure src/ changes, strictly universal ggml ops, zero CUDA kernels):
@@ -14,6 +14,10 @@ Partial mitigation for kuraneko1/llama.cpp-qsa-sidecar issue #34
   pooled keys directly via view_pooled_contiguous off scatter_pooled's output
   instead of gather_pooled (falls back to gather_pooled when fragmented or
   multi-seq); opt-in LLAMA_QSA_BLK_F16=1 stores blk_k as F16 (default F32)
+- Only create/expand scoring input leafs (pool_cells, pool_idxs, pool_mask,
+  tail_idxs, dense_mask/dense_pick) when consumed by at least one layer
+  (and make set_input_kpool nullptr-safe), preventing ggml_gallocr from
+  reusing stale offsets for unconsumed dynamic-size leafs when n_pool grows
 - Multi-seq & lifecycle safety: two-pass release-then-acquire in
   kpool_layout_update(), blk_relocated re-population on !keep slot moves,
   unified multi-seq blk_n_slots sizing + n_new_g free-slot clamp, and
@@ -24,13 +28,13 @@ Partial mitigation for kuraneko1/llama.cpp-qsa-sidecar issue #34
   share pzero/tail_f/live_tail/tail0/mask_top/pad_rows/pad_mask across all
   16 QSA layers
 ---
- src/llama-memory-hybrid-idx.cpp | 325 +++++++++++++++++++++++++++++---
+ src/llama-memory-hybrid-idx.cpp | 481 +++++++++++++++++++++++++-------
  src/llama-memory-hybrid-idx.h   |  16 +-
- src/models/qsa.cpp              | 127 ++++++++++---
- 3 files changed, 416 insertions(+), 52 deletions(-)
+ src/models/qsa.cpp              | 218 +++++++++++----
+ 3 files changed, 565 insertions(+), 150 deletions(-)
 
 diff --git a/src/llama-memory-hybrid-idx.cpp b/src/llama-memory-hybrid-idx.cpp
-index 23d8d1c..f273234 100644
+index 23d8d1c..9ccf970 100644
 --- a/src/llama-memory-hybrid-idx.cpp
 +++ b/src/llama-memory-hybrid-idx.cpp
 @@ -8,6 +8,8 @@
@@ -457,6 +461,57 @@ index 23d8d1c..f273234 100644
  void llama_memory_hybrid_idx_context::set_input_kpool_dense(ggml_tensor * dense_pick, const llama_ubatch * ubatch) const {
      const auto & st = kpool_cur();
  
+@@ -812,10 +1058,10 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells,
+         ggml_tensor * sel_mask, ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_rep,
+         const llama_ubatch * ubatch, ggml_tensor * new_pool_pos) const {
+     GGML_ASSERT(mem != nullptr && mem->get_mem_idx() != nullptr);
+-    GGML_ASSERT(ggml_backend_buffer_is_host(pool_cells->buffer));
+-    GGML_ASSERT(ggml_backend_buffer_is_host(pool_idxs->buffer));
+-    GGML_ASSERT(ggml_backend_buffer_is_host(pool_mask->buffer));
+-    GGML_ASSERT(ggml_backend_buffer_is_host(tail_idxs->buffer));
++    if (pool_cells != nullptr) { GGML_ASSERT(ggml_backend_buffer_is_host(pool_cells->buffer)); }
++    if (pool_idxs  != nullptr) { GGML_ASSERT(ggml_backend_buffer_is_host(pool_idxs->buffer)); }
++    if (pool_mask  != nullptr) { GGML_ASSERT(ggml_backend_buffer_is_host(pool_mask->buffer)); }
++    if (tail_idxs  != nullptr) { GGML_ASSERT(ggml_backend_buffer_is_host(tail_idxs->buffer)); }
+ 
+     const uint32_t kpool = mem->get_kpool();
+     const uint32_t n_kv  = get_idx()->get_n_kv();
+@@ -824,7 +1070,7 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells,
+     const auto & lay = mem->kpool_layout_get();
+ 
+     const uint32_t n_tokens = ubatch->n_tokens;
+-    const uint32_t n_pool   = (uint32_t) pool_cells->ne[0];
++    const uint32_t n_pool   = kpool_pad(st.n_pool_ub);
+     const uint32_t n_new    = st.n_new;
+     // the graph always pools at least one entry, padded to a stable bound, see kpool_build_state
+     const uint32_t n_new_g  = st.n_new_g;
+@@ -835,11 +1081,11 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells,
+     // the tail list holds the cells of the unfinished block, or of the whole own block
+     const uint32_t n_tail_max = own_block ? kpool : kpool - 1;
+ 
+-    GGML_ASSERT(n_pool == kpool_pad(st.n_pool_ub));
+     GGML_ASSERT(st.is_new.size() == st.n_pool_real);
+-    GGML_ASSERT(pool_mask->ne[0] == (int64_t) n_pool && pool_mask->ne[1] == (int64_t) n_tokens);
+-    GGML_ASSERT(tail_idxs->ne[0] == (int64_t) n_tail_max && tail_idxs->ne[1] == (int64_t) n_tokens);
+-    GGML_ASSERT(pool_idxs->ne[0] == (int64_t) kpool && pool_idxs->ne[1] == (int64_t) n_pool);
++    if (pool_cells != nullptr) { GGML_ASSERT(pool_cells->ne[0] == (int64_t) n_pool); }
++    if (pool_mask  != nullptr) { GGML_ASSERT(pool_mask->ne[0] == (int64_t) n_pool && pool_mask->ne[1] == (int64_t) n_tokens); }
++    if (tail_idxs  != nullptr) { GGML_ASSERT(tail_idxs->ne[0] == (int64_t) n_tail_max && tail_idxs->ne[1] == (int64_t) n_tokens); }
++    if (pool_idxs  != nullptr) { GGML_ASSERT(pool_idxs->ne[0] == (int64_t) kpool && pool_idxs->ne[1] == (int64_t) n_pool); }
+     GGML_ASSERT(ggml_backend_buffer_is_host(new_pool_idxs->buffer));
+     GGML_ASSERT(ggml_nelements(new_pool_idxs) == (int64_t) kpool*n_new_g);
+     // the graph always scatters the fresh pooled keys back into the cache, see build_qsa_sel
+@@ -911,8 +1157,8 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells,
+     std::vector<llama_pos> pool_end;
+     pool_end.reserve(n_pool);
+ 
+-    int32_t * pcell = (int32_t *) pool_cells->data;
+-    int32_t * pidx  = (int32_t *) pool_idxs->data;
++    int32_t * pcell = pool_cells != nullptr ? (int32_t *) pool_cells->data : nullptr;
++    int32_t * pidx  = pool_idxs  != nullptr ? (int32_t *) pool_idxs->data  : nullptr;
+     int32_t * nidx  = (int32_t *) new_pool_idxs->data;
+     int64_t * nrep  = (int64_t *) new_pool_rep->data;
+     int32_t * npos  = new_pool_pos != nullptr ? (int32_t *) new_pool_pos->data : nullptr;
 @@ -921,9 +1167,12 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells,
          std::fill(npos, npos + 4*n_new_g, 0);
      }
@@ -497,16 +552,24 @@ index 23d8d1c..f273234 100644
                  if (npos != nullptr) {
                      // a pooled key is rotated to the M-RoPE position of its first member
                      const uint32_t c = sq.cells[j].second;
-@@ -965,7 +1218,7 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells,
+@@ -965,9 +1218,13 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells,
              const uint32_t ip = (uint32_t) pool_end.size();
              GGML_ASSERT(ip + 1 < n_pool);
  
 -            pcell[ip] = (int32_t) gcell(sq, rep);
-+            pcell[ip] = (int32_t) dst_slot;
-             for (uint32_t k = 0; k < kpool; ++k) {
-                 pidx[(size_t) ip*kpool + k] = (int32_t) sq.cells[j + k].second;
+-            for (uint32_t k = 0; k < kpool; ++k) {
+-                pidx[(size_t) ip*kpool + k] = (int32_t) sq.cells[j + k].second;
++            if (pcell != nullptr) {
++                pcell[ip] = (int32_t) dst_slot;
++            }
++            if (pidx != nullptr) {
++                for (uint32_t k = 0; k < kpool; ++k) {
++                    pidx[(size_t) ip*kpool + k] = (int32_t) sq.cells[j + k].second;
++                }
              }
-@@ -979,22 +1232,38 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells,
+ 
+             pool_end.push_back(sq.cells[j + kpool - 1].first);
+@@ -979,91 +1236,117 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells,
      // Padded entries re-pool cells whose pooled slot is never read: only the reps of complete pools are read.
      // Each entry takes its own cell, entries sharing one would write it from several threads in the scatter.
      if (n_new_g > n_new) {
@@ -547,13 +610,150 @@ index 23d8d1c..f273234 100644
      }
  
      const uint32_t n_pool_real = (uint32_t) pool_end.size();
-+    const int32_t pad_pcell = use_blk ? (int32_t) (blk_n_slots - 1) : (int32_t) dummy_cell;
-     for (uint32_t ip = n_pool_real; ip < n_pool; ++ip) {
+-    for (uint32_t ip = n_pool_real; ip < n_pool; ++ip) {
 -        pcell[ip] = (int32_t) dummy_cell; // pool_cells always addresses the K storage
-+        pcell[ip] = pad_pcell; // pool_cells always addresses valid storage
-         for (uint32_t k = 0; k < kpool; ++k) {
-             pidx[(size_t) ip*kpool + k] = sentinel;
+-        for (uint32_t k = 0; k < kpool; ++k) {
+-            pidx[(size_t) ip*kpool + k] = sentinel;
++    const int32_t pad_pcell = use_blk ? (int32_t) (blk_n_slots - 1) : (int32_t) dummy_cell;
++    if (pcell != nullptr || pidx != nullptr) {
++        for (uint32_t ip = n_pool_real; ip < n_pool; ++ip) {
++            if (pcell != nullptr) {
++                pcell[ip] = pad_pcell; // pool_cells always addresses valid storage
++            }
++            if (pidx != nullptr) {
++                for (uint32_t k = 0; k < kpool; ++k) {
++                    pidx[(size_t) ip*kpool + k] = sentinel;
++                }
++            }
          }
+     }
+ 
+     // a pool is visible when it belongs to the token's sequence and ends at or before it
+-    auto fill_mask = [&](auto * data) {
+-        using T = std::remove_pointer_t<decltype(data)>;
+-        const T keep = llama_cast<T>(0.0f);
+-        const T drop = llama_cast<T>(-INFINITY);
+-
+-        for (uint32_t i = 0; i < n_tokens; ++i) {
+-            const llama_seq_id s = ubatch->seq_id[i][0];
+-            const llama_pos    p = ubatch->pos[i];
+-
+-            T * row = data + (size_t) i*n_pool;
+-            std::fill(row, row + n_pool, drop);
+-
+-            const uint32_t p0 = seq_pool_start[s];
+-            const uint32_t p1 = p0 + (uint32_t) lay.seqs[s].pools.size();
+-            const uint32_t nv = by_order ? std::min(p1 - p0, (uint32_t) ((rank[i] + 1)/kpool)) :
+-                (uint32_t) (std::upper_bound(pool_end.begin() + p0, pool_end.begin() + p1, p) - (pool_end.begin() + p0));
+-            std::fill(row + p0, row + p0 + nv, keep);
+-
+-            // Finite visible pools occupy the first min(nv, n_top) ranked slots.
+-            if (gm != nullptr) {
+-                const uint32_t nvc = std::min(nv, n_top);
+-                float * grow = gm + (size_t) i*n_sel;
+-                std::fill(grow,                        grow + (size_t) nvc*kpool,  0.0f);
+-                std::fill(grow + (size_t) nvc*kpool,   grow + (size_t) n_top*kpool, -INFINITY);
++    if (pool_mask != nullptr) {
++        auto fill_mask = [&](auto * data) {
++            using T = std::remove_pointer_t<decltype(data)>;
++            const T keep = llama_cast<T>(0.0f);
++            const T drop = llama_cast<T>(-INFINITY);
++
++            for (uint32_t i = 0; i < n_tokens; ++i) {
++                const llama_seq_id s = ubatch->seq_id[i][0];
++                const llama_pos    p = ubatch->pos[i];
++
++                T * row = data + (size_t) i*n_pool;
++                std::fill(row, row + n_pool, drop);
++
++                const uint32_t p0 = seq_pool_start[s];
++                const uint32_t p1 = p0 + (uint32_t) lay.seqs[s].pools.size();
++                const uint32_t nv = by_order ? std::min(p1 - p0, (uint32_t) ((rank[i] + 1)/kpool)) :
++                    (uint32_t) (std::upper_bound(pool_end.begin() + p0, pool_end.begin() + p1, p) - (pool_end.begin() + p0));
++                std::fill(row + p0, row + p0 + nv, keep);
++
++                // Finite visible pools occupy the first min(nv, n_top) ranked slots.
++                if (gm != nullptr) {
++                    const uint32_t nvc = std::min(nv, n_top);
++                    float * grow = gm + (size_t) i*n_sel;
++                    std::fill(grow,                        grow + (size_t) nvc*kpool,  0.0f);
++                    std::fill(grow + (size_t) nvc*kpool,   grow + (size_t) n_top*kpool, -INFINITY);
++                }
+             }
++        };
++        if (pool_mask->type == GGML_TYPE_F16) {
++            fill_mask((ggml_fp16_t *) pool_mask->data);
++        } else {
++            fill_mask((float *) pool_mask->data);
+         }
+-    };
+-    if (pool_mask->type == GGML_TYPE_F16) {
+-        fill_mask((ggml_fp16_t *) pool_mask->data);
+-    } else {
+-        fill_mask((float *) pool_mask->data);
+     }
+ 
+-    int32_t * tidx = (int32_t *) tail_idxs->data;
+-    for (uint32_t i = 0; i < n_tokens; ++i) {
+-        const llama_seq_id s = ubatch->seq_id[i][0];
+-        const llama_pos    p = ubatch->pos[i];
+-        const auto & sq = lay.seqs[s];
++    if (tail_idxs != nullptr) {
++        int32_t * tidx = (int32_t *) tail_idxs->data;
++        for (uint32_t i = 0; i < n_tokens; ++i) {
++            const llama_seq_id s = ubatch->seq_id[i][0];
++            const llama_pos    p = ubatch->pos[i];
++            const auto & sq = lay.seqs[s];
+ 
+-        // the tokens of the unfinished block ending at this one, or with own_block of the block this one is in
+-        const uint32_t n_tail = by_order ?
+-            (own_block ? (uint32_t) (rank[i] % kpool) + 1 : (uint32_t) ((rank[i] + 1) % kpool)) :
+-            (own_block ? (uint32_t) ((p - sq.pos_min) % (llama_pos) kpool) + 1 : (uint32_t) ((p - sq.pos_min + 1) % (llama_pos) kpool));
+-
+-        for (uint32_t k = 0; k < n_tail_max; ++k) {
+-            int32_t cell = sentinel;
+-            bool    real = false;
+-            if (k < n_tail && by_order) {
+-                const uint32_t c = sq.cells[rank[i] - k].second;
+-                cell = (int32_t) c;
+-                real = true;
+-            } else if (k < n_tail) {
+-                const llama_pos pt = p - (llama_pos) k;
+-                auto it = std::lower_bound(sq.cells.begin(), sq.cells.end(), std::make_pair(pt, 0u));
+-                if (it != sq.cells.end() && it->first == pt) {
+-                    cell = (int32_t) it->second;
++            // the tokens of the unfinished block ending at this one, or with own_block of the block this one is in
++            const uint32_t n_tail = by_order ?
++                (own_block ? (uint32_t) (rank[i] % kpool) + 1 : (uint32_t) ((rank[i] + 1) % kpool)) :
++                (own_block ? (uint32_t) ((p - sq.pos_min) % (llama_pos) kpool) + 1 : (uint32_t) ((p - sq.pos_min + 1) % (llama_pos) kpool));
++
++            for (uint32_t k = 0; k < n_tail_max; ++k) {
++                int32_t cell = sentinel;
++                bool    real = false;
++                if (k < n_tail && by_order) {
++                    const uint32_t c = sq.cells[rank[i] - k].second;
++                    cell = (int32_t) c;
+                     real = true;
++                } else if (k < n_tail) {
++                    const llama_pos pt = p - (llama_pos) k;
++                    auto it = std::lower_bound(sq.cells.begin(), sq.cells.end(), std::make_pair(pt, 0u));
++                    if (it != sq.cells.end() && it->first == pt) {
++                        cell = (int32_t) it->second;
++                        real = true;
++                    }
+                 }
+-            }
+-            tidx[(size_t) i*n_tail_max + k] = cell;
++                tidx[(size_t) i*n_tail_max + k] = cell;
+ 
+-            if (gm != nullptr && n_sel % kpool != 0) {
+-                gm[(size_t) i*n_sel + (size_t) n_top*kpool + k] = real ? 0.0f : -INFINITY;
++                if (gm != nullptr && n_sel % kpool != 0) {
++                    gm[(size_t) i*n_sel + (size_t) n_top*kpool + k] = real ? 0.0f : -INFINITY;
++                }
+             }
+         }
+     }
 diff --git a/src/llama-memory-hybrid-idx.h b/src/llama-memory-hybrid-idx.h
 index fa1ad37..90cdac7 100644
 --- a/src/llama-memory-hybrid-idx.h
@@ -607,7 +807,7 @@ index fa1ad37..90cdac7 100644
      void set_input_kpool_dense(ggml_tensor * dense_pick, const llama_ubatch * ubatch) const;
      kpool_access get_kpool_access(ggml_context * ctx, int32_t il, int64_t n_embd) const;
 diff --git a/src/models/qsa.cpp b/src/models/qsa.cpp
-index a830471..d028aea 100644
+index a830471..8471497 100644
 --- a/src/models/qsa.cpp
 +++ b/src/models/qsa.cpp
 @@ -17,8 +17,8 @@
@@ -616,24 +816,62 @@ index a830471..d028aea 100644
  public:
 -    llm_graph_input_kpool(const llama_memory_hybrid_idx_context * mctx, uint32_t kpool, bool causal_attn) :
 -        mctx(mctx), kpool(kpool), causal_attn(causal_attn) {}
-+    llm_graph_input_kpool(const llama_memory_hybrid_idx_context * mctx, uint32_t kpool, uint32_t top_k_pools, bool causal_attn) :
-+        mctx(mctx), kpool(kpool), top_k_pools(top_k_pools), causal_attn(causal_attn) {}
++    llm_graph_input_kpool(const llama_memory_hybrid_idx_context * mctx, uint32_t kpool, uint32_t top_k_pools, bool own_block, bool causal_attn) :
++        mctx(mctx), kpool(kpool), top_k_pools(top_k_pools), own_block(own_block), causal_attn(causal_attn) {}
      virtual ~llm_graph_input_kpool() = default;
  
      void set_input(const llama_ubatch * ubatch) override {
-@@ -48,6 +48,11 @@ public:
+@@ -42,19 +42,40 @@ public:
+         bool res = true;
+ 
+         res &= k_idxs->ne[0]     == params.ubatch.n_tokens;
+-        res &= pool_cells->ne[0] == mctx->get_n_kpool();
+-        res &= pool_mask->ne[1]  == params.ubatch.n_tokens;
+-        res &= tail_idxs->ne[1]  == params.ubatch.n_tokens;
          // the scatter mask shape follows n_kv
          res &= n_kv              == idx->get_n_kv();
          res &= n_new             == mctx->get_n_kpool_new();
 +        res &= blk_contiguous    == mctx->get_kpool_blk_contiguous();
-+        const uint32_t n_top_pool_cur = std::min<uint32_t>(mctx->get_n_kpool(), top_k_pools);
-+        const bool all_top_live_cur   = (params.ubatch.n_tokens == 1) && (mctx->get_kpool_n_vis_tok0() >= n_top_pool_cur);
-+        res &= all_top_live      == all_top_live_cur;
-+        res &= single_seq_unq    == (params.ubatch.n_seqs_unq == 1u);
  
-         // the graph holds the dense routing only when a token of the ubatch needs it
-         res &= (dense_pick != nullptr) == (mctx->get_n_kpool_dense() > 0);
-@@ -85,13 +90,26 @@ public:
+-        // the graph holds the dense routing only when a token of the ubatch needs it
+-        res &= (dense_pick != nullptr) == (mctx->get_n_kpool_dense() > 0);
+-        if (dense_pick) {
+-            const uint32_t n_stream = params.cparams.kv_unified ? 1 : params.ubatch.n_seqs_unq;
+-            res &= dense_mask.raw->ne[1] == params.ubatch.n_tokens/n_stream;
+-            res &= dense_mask.raw->ne[3] == n_stream;
++        bool any_output_qsa_sel_cur = false;
++        for (bool v : params.cparams.output_qsa_sel) {
++            if (v) {
++                any_output_qsa_sel_cur = true;
++                break;
++            }
++        }
++        const bool all_short_dense_cur =
++                own_block
++                && (int64_t) idx->get_n_kv() <= (int64_t) (kpool * top_k_pools)
++                && !any_output_qsa_sel_cur;
++        res &= all_short_dense   == all_short_dense_cur;
++
++        if (!all_short_dense) {
++            res &= n_pool            == mctx->get_n_kpool();
++            res &= pool_mask->ne[1]  == params.ubatch.n_tokens;
++            res &= tail_idxs->ne[1]  == params.ubatch.n_tokens;
++            const uint32_t n_top_pool_cur = std::min<uint32_t>(mctx->get_n_kpool(), top_k_pools);
++            const bool all_top_live_cur   = (params.ubatch.n_tokens == 1) && (mctx->get_kpool_n_vis_tok0() >= n_top_pool_cur);
++            res &= all_top_live      == all_top_live_cur;
++            res &= single_seq_unq    == (params.ubatch.n_seqs_unq == 1u);
++
++            // the graph holds the dense routing only when a token of the ubatch needs it
++            res &= (dense_pick != nullptr) == (mctx->get_n_kpool_dense() > 0);
++            if (dense_pick) {
++                const uint32_t n_stream = params.cparams.kv_unified ? 1 : params.ubatch.n_seqs_unq;
++                res &= dense_mask.raw->ne[1] == params.ubatch.n_tokens/n_stream;
++                res &= dense_mask.raw->ne[3] == n_stream;
++            }
+         }
+ 
+         return res;
+@@ -85,13 +106,29 @@ public:
      // set by build_qsa_sel when multi-token verify (T=2..8) compacts K/V to a static union of top-K cells
      ggml_tensor * kv_union_rows = nullptr; // I32 [n_union]
  
@@ -649,31 +887,50 @@ index a830471..d028aea 100644
      const llama_memory_hybrid_idx_context * mctx;
      const uint32_t kpool;
 +    const uint32_t top_k_pools;
++    const bool     own_block;
      const bool     causal_attn;
 -    uint32_t n_new  = 0; // padded to a stable bound, never below 1
 -    uint32_t n_tail = 0; // cells of the tail list: kpool - 1, or kpool when the own block is always attended
 -    uint32_t n_sel  = 0;
 -    uint32_t n_kv   = 0;
-+    uint32_t n_new          = 0; // padded to a stable bound, never below 1
-+    uint32_t n_tail         = 0; // cells of the tail list: kpool - 1, or kpool when the own block is always attended
-+    uint32_t n_sel          = 0;
-+    uint32_t n_kv           = 0;
-+    bool     blk_contiguous = false;
-+    bool     all_top_live   = false;
-+    bool     single_seq_unq = false;
++    uint32_t n_pool          = 0;
++    uint32_t n_new           = 0; // padded to a stable bound, never below 1
++    uint32_t n_tail          = 0; // cells of the tail list: kpool - 1, or kpool when the own block is always attended
++    uint32_t n_sel           = 0;
++    uint32_t n_kv            = 0;
++    bool     blk_contiguous  = false;
++    bool     all_top_live    = false;
++    bool     single_seq_unq  = false;
++    bool     all_short_dense = false;
  };
  
  llm_build_qsa_base::llm_graph_input_kpool * llm_build_qsa_base::build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb) {
-@@ -102,7 +120,7 @@ llm_build_qsa_base::llm_graph_input_kpool * llm_build_qsa_base::build_inp_kpool(
+@@ -102,29 +139,51 @@ llm_build_qsa_base::llm_graph_input_kpool * llm_build_qsa_base::build_inp_kpool(
      const uint32_t n_pool = mctx_hyb->get_n_kpool();
      const uint32_t n_tail = hparams.indexer_kpool_own_block ? kpool : kpool - 1;
  
 -    auto inp = std::make_unique<llm_graph_input_kpool>(mctx_hyb, kpool, cparams.causal_attn);
-+    auto inp = std::make_unique<llm_graph_input_kpool>(mctx_hyb, kpool, hparams.indexer_top_k / kpool, cparams.causal_attn);
+-
+-    inp->k_idxs     = mctx_idx->build_input_k_idxs(ctx0, ubatch);
+-    inp->pool_cells = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_pool);
+-    inp->pool_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, n_pool);
+-    inp->pool_mask  = ggml_new_tensor_2d(ctx0, hparams.indexer_fp32 ? GGML_TYPE_F32 : GGML_TYPE_F16, n_pool, n_tokens);
+-    inp->tail_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, n_tail, n_tokens);
+-    ggml_set_input(inp->pool_cells);
+-    ggml_set_input(inp->pool_idxs);
+-    ggml_set_input(inp->pool_mask);
+-    ggml_set_input(inp->tail_idxs);
+-
+-    // set_input fills them all, so keep them allocated even when no op reads them
+-    ggml_build_forward_expand(gf, inp->pool_cells);
+-    ggml_build_forward_expand(gf, inp->pool_idxs);
+-    ggml_build_forward_expand(gf, inp->pool_mask);
+-    ggml_build_forward_expand(gf, inp->tail_idxs);
++    auto inp = std::make_unique<llm_graph_input_kpool>(mctx_hyb, kpool, hparams.indexer_top_k / kpool, hparams.indexer_kpool_own_block, cparams.causal_attn);
  
-     inp->k_idxs     = mctx_idx->build_input_k_idxs(ctx0, ubatch);
-     inp->pool_cells = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_pool);
-@@ -124,7 +142,11 @@ llm_build_qsa_base::llm_graph_input_kpool * llm_build_qsa_base::build_inp_kpool(
++    inp->k_idxs = mctx_idx->build_input_k_idxs(ctx0, ubatch);
+     inp->n_kv   = mctx_idx->get_n_kv();
++    inp->n_pool = n_pool;
      inp->n_new  = mctx_hyb->get_n_kpool_new();
      inp->n_tail = n_tail;
      // the top blocks plus the tail
@@ -683,10 +940,60 @@ index a830471..d028aea 100644
 +    inp->blk_contiguous = mctx_hyb->get_kpool_blk_contiguous();
 +    inp->all_top_live   = (n_tokens == 1) && (mctx_hyb->get_kpool_n_vis_tok0() >= n_top_pool);
 +    inp->single_seq_unq = (ubatch.n_seqs_unq == 1u);
++
++    bool any_output_qsa_sel = false;
++    for (bool v : cparams.output_qsa_sel) {
++        if (v) {
++            any_output_qsa_sel = true;
++            break;
++        }
++    }
++    inp->all_short_dense =
++            hparams.indexer_kpool_own_block
++            && (int64_t) inp->n_kv <= (int64_t) hparams.indexer_top_k
++            && !any_output_qsa_sel;
++
++    // Only create scoring/selection inputs when at least one layer will consume them.
++    // Leaving unconsumed dynamic-size input leafs in gf can cause ggml_gallocr to reuse stale
++    // offsets when n_pool grows on graph rebuilds.
++    if (!inp->all_short_dense) {
++        if (!inp->blk_contiguous) {
++            inp->pool_cells = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_pool);
++            ggml_set_input(inp->pool_cells);
++            ggml_build_forward_expand(gf, inp->pool_cells);
++        }
++        inp->pool_idxs = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, n_pool);
++        inp->pool_mask = ggml_new_tensor_2d(ctx0, hparams.indexer_fp32 ? GGML_TYPE_F32 : GGML_TYPE_F16, n_pool, n_tokens);
++        inp->tail_idxs = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, n_tail, n_tokens);
++        ggml_set_input(inp->pool_idxs);
++        ggml_set_input(inp->pool_mask);
++        ggml_set_input(inp->tail_idxs);
++        ggml_build_forward_expand(gf, inp->pool_idxs);
++        ggml_build_forward_expand(gf, inp->pool_mask);
++        ggml_build_forward_expand(gf, inp->tail_idxs);
++    }
  
      inp->new_pool_idxs = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, inp->n_new);
      ggml_set_input(inp->new_pool_idxs);
-@@ -222,8 +244,10 @@ ggml_tensor * llm_build_qsa_base::build_qsa_sel(
+@@ -136,7 +195,7 @@ llm_build_qsa_base::llm_graph_input_kpool * llm_build_qsa_base::build_inp_kpool(
+     inp->new_pool_pos = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, 4*inp->n_new);
+     ggml_set_input(inp->new_pool_pos);
+ 
+-    if (mctx_hyb->get_n_kpool_dense() > 0) {
++    if (!inp->all_short_dense && mctx_hyb->get_n_kpool_dense() > 0) {
+         GGML_ASSERT(mctx_hyb->get_attn()->get_n_kv() == inp->n_kv);
+ 
+         const uint32_t n_stream = cparams.kv_unified ? 1 : ubatch.n_seqs_unq;
+@@ -206,7 +265,7 @@ ggml_tensor * llm_build_qsa_base::build_qsa_sel(
+     const int64_t idx_dim = hparams.indexer_head_size;
+     const int64_t n_idx_h = hparams.indexer_n_head;
+     const int64_t kpool   = inp_kpool->kpool;
+-    const int64_t n_pool  = inp_kpool->pool_cells->ne[0];
++    const int64_t n_pool  = inp_kpool->n_pool;
+     const int64_t n_new   = inp_kpool->n_new;
+ 
+     GGML_ASSERT(hparams.dsv4_compress_ratios[il] == kpool);
+@@ -222,8 +281,10 @@ ggml_tensor * llm_build_qsa_base::build_qsa_sel(
          cb(k_raw, "indexer_k_token", il);
      }
  
@@ -699,7 +1006,7 @@ index a830471..d028aea 100644
      ggml_build_forward_expand(gf, mctx_idx->cpy_k(ctx0, packed, inp_kpool->k_idxs, il));
  
      // the token keys and the persistent pooled slots, see llama_memory_hybrid_idx::mem_idx_stale
-@@ -255,10 +279,26 @@ ggml_tensor * llm_build_qsa_base::build_qsa_sel(
+@@ -255,10 +316,26 @@ ggml_tensor * llm_build_qsa_base::build_qsa_sel(
      pooled_new = ggml_reshape_2d(ctx0, pooled_new, idx_dim, n_new);
      cb(pooled_new, "indexer_pool_k_new", il);
  
@@ -730,7 +1037,7 @@ index a830471..d028aea 100644
      pooled = ggml_reshape_3d(ctx0, pooled, idx_dim, 1, n_pool);
      cb(pooled, "indexer_k", il);
  
-@@ -340,11 +380,57 @@ ggml_tensor * llm_build_qsa_base::build_qsa_sel(
+@@ -340,11 +417,57 @@ ggml_tensor * llm_build_qsa_base::build_qsa_sel(
              && n_tokens == 1
              && !inp_kpool->dense_pick
              && inp_kpool->n_kv > n_sel_pad) {
@@ -789,7 +1096,7 @@ index a830471..d028aea 100644
          ggml_tensor * tail = ggml_reshape_1d(ctx0, inp_kpool->tail_idxs, inp_kpool->n_tail); // I32 [n_tail]
  
          ggml_tensor * top_score = ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, score, 1, n_pool),
-@@ -352,18 +438,14 @@ ggml_tensor * llm_build_qsa_base::build_qsa_sel(
+@@ -352,18 +475,14 @@ ggml_tensor * llm_build_qsa_base::build_qsa_sel(
          ggml_tensor * live_pool = ggml_clamp(ctx0, ggml_scale_bias(ctx0, top_score, 1.0f, 1.0f), 0.0f, 1.0f);
          live_pool = ggml_reshape_1d(ctx0, ggml_repeat_4d(ctx0, live_pool, kpool, n_top_pool, 1, 1), kpool*n_top_pool);
  
@@ -810,7 +1117,7 @@ index a830471..d028aea 100644
  
          ggml_tensor * sel_idx = ggml_concat(ctx0, sel_top, tail, 0);        // I32 [n_sel]
          ggml_tensor * live    = ggml_concat(ctx0, live_pool, live_tail, 0); // F32 [n_sel]
-@@ -372,13 +454,12 @@ ggml_tensor * llm_build_qsa_base::build_qsa_sel(
+@@ -372,13 +491,12 @@ ggml_tensor * llm_build_qsa_base::build_qsa_sel(
          ggml_tensor * rows_live_f32 = ggml_mul(ctx0, ggml_cast(ctx0, sel_idx, GGML_TYPE_F32), live);
          ggml_tensor * mask_live     = ggml_cast(ctx0, ggml_log(ctx0, live), type_mask);
  
