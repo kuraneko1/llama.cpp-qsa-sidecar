@@ -1,6 +1,6 @@
 # Verification (2026-12-10, Patches `0001`–`0026`)
 
-Upstream base: [`ggml-org/llama.cpp` `b13004` (`a105b1924`)](https://github.com/ggml-org/llama.cpp/commit/a105b1924) (strictly universal `ggml` ops, zero GPU-specific CUDA kernels). Applying `patches/0001-*.patch` through `patches/0026-*.patch` via `git am` also creates `docs/qsa-sidecar.md`, `convert_qsa_indexer_to_gguf.py` (`--outtype {f32,f16,q8_0}`), `convert_dfly2_to_gguf.py`, and `scripts/qsa-strip-indexer.py` inside the patched `llama.cpp` tree.
+Upstream base: [`ggml-org/llama.cpp` `b13004` (`a105b1924`)](https://github.com/ggml-org/llama.cpp/commit/a105b1924) (strictly universal `ggml` ops, zero GPU-specific CUDA kernels). Applying `patches/0001-*.patch` through `patches/0027-*.patch` via `git am` also creates `docs/qsa-sidecar.md`, `convert_qsa_indexer_to_gguf.py` (`--outtype {f32,f16,q8_0}`), `convert_dfly2_to_gguf.py`, and `scripts/qsa-strip-indexer.py` inside the patched `llama.cpp` tree.
 
 Models used:
 
@@ -228,7 +228,7 @@ Verified on Tesla V100-PCIE-32GB GPU 0 (`base-exact.gguf` + `qsa-indexer-v2-q8_0
   - `convert_qsa_indexer_to_gguf.py`: verified BF16 `.safetensors` conversion across `--outtype f32`, `f16`, and `q8_0` (2D projections quantized, 1D norms exact `F32`).
   - `test-qsa-sidecar` (`sm_89` RTX 4070 & `sm_70` V100): **OK** (all positive parity checks + 8 negative load-time rejection checks passed).
   - `test-llama-archs -a "^(dfly2|qwen35)$"` (`sm_89` & `sm_70`): **all 3 test(s) passed** (`V100` `NMSE 2.19e-08`, mixed batch `1.13e-08`).
-- **Z170 V100 32GB regression check (`CUDA_VISIBLE_DEVICES=1`, `Tesla PG500-216` V100 32GB with HBM2 ECC enabled; `base-exact.gguf` + `qsa-indexer-v2-q8_0.gguf` + `dfly2-p6c-Q4_K_M.gguf`, `-ngl 99 -np 1 -ngld 99 -fa 1`)**:
+- **V100 32GB regression check (`CUDA_VISIBLE_DEVICES=1`, `Tesla PG500-216` V100 32GB with HBM2 ECC enabled; `base-exact.gguf` + `qsa-indexer-v2-q8_0.gguf` + `dfly2-p6c-Q4_K_M.gguf`, `-ngl 99 -np 1 -ngld 99 -fa 1`)**:
   - **8k DFly2 `n_max=3`**: `math 59.64 t/s` (`tau = 2.91`, `168/244`), `code 47.17 t/s` (`tau = 2.19`, `139/261`), `ja 45.33 t/s` (`tau = 2.02`, `129/261`) → avg **`50.72 t/s`** (HBM2 ECC-on GPU 1 vs `57.49 t/s` on ECC-off GPU 0).
   - **8k DMTP `n_max=3` (`LLAMA_DFLY2_DMTP=1`)**: `math 60.87 t/s` (`tau = 3.05`, `172/235`), `code 46.51 t/s` (`tau = 2.25`, `142/263`), `ja 47.30 t/s` (`tau = 2.19`, `139/247`) → avg **`51.56 t/s`** (`+0.84 t/s` over standalone DFly2 on ECC-on GPU 1).
   - **27.4k DFly2 `n_max=3` (`-c 40960 -ctk q8_0 -ctv q8_0`, `prompt_n = 27,383`)**: **`44.22 t/s`** (`57.59 ms/rnd`, **`tau = 2.56`**, `117/193 = 60.6%` draft acceptance, `72/72` generation graphs reused), needle `AURORA-9421` **PASS** (`hit = True`).
@@ -252,7 +252,7 @@ Verified on Tesla V100-PCIE-32GB GPU 0 (`base-exact.gguf` + `qsa-indexer-v2-q8_0
 | #31 | `fused_kv_rows` vs `fused_kv_rows_batch` is chosen per batch shape (partial: probe coverage with `n_parallel > 1`; issue stays open). |
 | #33 | `n_outputs == 0` small ubatches get their own graph slot; large ubatches keep sharing slot 9 (a separate large-ubatch slot added a second scheduler arena to every model, so it was dropped). |
 
-### V100 A/B (Z170 GPU1, `0020` → `0021` @ `dd60ec692`)
+### V100 A/B (V100 GPU1, `0020` → `0021` @ `dd60ec692`)
 
 Tesla PG500-216 (V100 32GB, HBM2 ECC on), `CUDA_VISIBLE_DEVICES=1`, `base-exact.gguf` + `qsa-indexer-v2-q8_0.gguf` + `dfly2-p6c-Q4_K_M.gguf`, `-ngl 99 -np 1 -ngld 99 -fa 1`, greedy, 256 tokens (8k) / 192 tokens (27.4k, `-c 40960 -ctk q8_0 -ctv q8_0`, `prompt_n = 27,383`); configurations interleaved between builds, one run each.
 
@@ -266,7 +266,7 @@ Tesla PG500-216 (V100 32GB, HBM2 ECC on), `CUDA_VISIBLE_DEVICES=1`, `base-exact.
 
 - Startup log (`-v`): `0020` `fused top-k mask probe emitted no matching nodes, set to disabled`; `0021` `fused top-k mask enabled`. 27.4k prefill `623 → 640 t/s`.
 - Needle `AURORA-9421` PASS in every long run. QSA-baseline output identical between builds.
-- The last 5 commits (`c4e83c2b5`, `a501f0788`, `cf70a5283`, `1cfa51800`, `e4d974eee`) were not re-benchmarked on V100 (both Z170 GPUs were in use by other jobs); they were verified on the RTX 4070 below.
+- The last 5 commits (`c4e83c2b5`, `a501f0788`, `cf70a5283`, `1cfa51800`, `e4d974eee`) were not re-benchmarked on V100 (both V100 host GPUs were in use by other jobs); they were verified on the RTX 4070 below.
 
 ### RTX 4070 checks (`1dc85518f` tree, `sm_89`, 27B partially offloaded `-ngl 23`)
 
@@ -290,7 +290,7 @@ Partial mitigation for [issue #34](https://github.com/kuraneko1/llama.cpp-qsa-si
 - **Contiguous pooled-key cache (`blk_k`)**: allocates a per-layer contiguous `[idx_dim, blk_n_slots]` buffer on the same device buffer type as each QSA layer (`indexer_kpool_own_block` only). When `blk_contiguous` holds, `build_qsa_sel` reads pooled keys directly via `view_pooled_contiguous` off `scatter_pooled`'s return tensor instead of `gather_pooled` (falling back to `gather_pooled` when fragmented or multi-seq). Opt-in `LLAMA_QSA_BLK_F16=1` stores `blk_k` as `GGML_TYPE_F16` (default `GGML_TYPE_F32`).
 - **`kv_rows` fast path + 16-layer shared tensors**: exposes `all_top_live` in `llm_graph_input_kpool` (checked in `can_reuse`) to skip `top_score`, `live_pool`, and 2048-element `cast/mul/log` when all selected blocks are live, and shares `pzero`, `tail_f`, `live_tail`, `tail0`, `mask_top`, `pad_rows`, and `pad_mask` once per graph across all 16 QSA layers.
 
-### Tests & V100 `llama-bench` (Z170 GPU0, `0021` → `0022`)
+### Tests & V100 `llama-bench` (V100 GPU0, `0021` → `0022`)
 
 - **CPU `test-qsa-sidecar`**: default `F32` **PASS**, `LLAMA_QSA_BLK_F16=1` **PASS** (budget / rollback / state restore / embedding all 0 errors).
 - **CPU `test-llama-archs -a "^(dfly2|qwen35|qwen4exp)$"`**: **2/2 PASS** (`qwen35` NMSE `0.00e+00`, `qwen4exp` NMSE `0.00e+00`).
@@ -307,7 +307,7 @@ Partial mitigation for [issue #34](https://github.com/kuraneko1/llama.cpp-qsa-si
 - Remaining ~`1.7 ms/tok` at 27k is CUDA-side fixed cost (`ggml_top_k` radix top-k, F32 `idx_q`/`idx_k` projection, score GEMM + remaining small `kv_rows` ops); issue #34 was closed as complete within the universal-`ggml`-ops scope of this distribution series.
 - **Audit hardening & `ggml_gallocr` leaf fix**: two-pass release-then-acquire in `kpool_layout_update()`, `blk_relocated` forced re-population on `!keep`, unified multi-seq `blk_n_slots` sizing + `n_new_g` free-slot clamp, `single_seq_unq` check in `llm_graph_input_kpool::can_reuse()`, and omitting unconsumed scoring input leafs (`pool_cells` under `blk_contiguous`, and `pool_cells`/`pool_idxs`/`pool_mask`/`tail_idxs`/`dense_*` under `all_short_dense`) with `nullptr`-safe `set_input_kpool` so `ggml_gallocr` never reuses stale offsets when `n_pool` grows.
 
-### V100 A/B with DFly2 / MTP / DMTP (Z170 GPU0, `0021` → `0022`)
+### V100 A/B with DFly2 / MTP / DMTP (V100 GPU0, `0021` → `0022`)
 
 Tesla V100-PCIE-32GB GPU0, `base-exact.gguf` + `qsa-indexer-v2-q8_0.gguf` + `dfly2-p6c-Q4_K_M.gguf`, `-ngl 99 -np 1 -ngld 99 -fa 1`, greedy, 256 tokens (`8k`, avg of `code`/`math`/`ja`) / 192 tokens (`27.4k`, `-c 40960 -ctk q8_0 -ctv q8_0`, `prompt_n = 27,383`, needle `AURORA-9421` **PASS** in every long run):
 
@@ -328,7 +328,7 @@ Tesla V100-PCIE-32GB GPU0, `base-exact.gguf` + `qsa-indexer-v2-q8_0.gguf` + `dfl
   - CPU `test-llama-archs -a "^(dfly2|qwen35|qwen4exp)$"`: **2/2 PASS** (`qwen35` NMSE `0.00e+00`, `qwen4exp` NMSE `0.00e+00`).
   - GPU 1 27.4k Needle + DFly2 (`-c 40960 -ctk q8_0 -ctv q8_0`, `AURORA-9421`): `temp=0.0` (`37.74 t/s`, `tau=2.32`, `acc=91/170`, **PASS**) & `temp=0.7, top_p=0.95` (`40.38 t/s`, `tau=2.50`, `acc=96/161`, **PASS**).
 
-### 262k Context (`-c 262144 -ctk q8_0 -ctv q8_0`) VRAM Comparison (Z170 GPU1, `0022` → `0023`)
+### 262k Context (`-c 262144 -ctk q8_0 -ctv q8_0`) VRAM Comparison (V100 GPU1, `0022` → `0023`)
 
 Tesla PG500-216 (32 GB, ECC on, usable `32,494 MiB`), `base-exact.gguf` + `qsa-indexer-v2-q8_0.gguf` + `dfly2-p6c-Q4_K_M.gguf`, `-ngl 99 -ngld 99 -fa 1 -np 1`:
 
@@ -353,7 +353,7 @@ QSA indexer cache at 262k drops from **`4,608.0 MiB`** (`4,096.0 MiB` `f32` `mem
   - `CUDA_VISIBLE_DEVICES=0 ./test-qsa-sidecar`: **OK** (batch `1/3/5` diff `0`, rollback `0`, state restore `0`, embedding `0`).
   - `git apply --check patches/0026-*.patch`: **OK**.
 
-### 262k VRAM Breakdown & Full-Sweep A/B (Z170 GPU 0: Tesla V100-PCIE-32GB, ECC off, `-c 262144 -b 2048 -ub 1024 -ctk q8_0 -ctv q8_0 -fa on -np 1`)
+### 262k VRAM Breakdown & Full-Sweep A/B (V100 host GPU 0: Tesla V100-PCIE-32GB, ECC off, `-c 262144 -b 2048 -ub 1024 -ctk q8_0 -ctv q8_0 -fa on -np 1`)
 
 `base-exact.gguf` + `qsa-indexer-v2-f16.gguf` + `dfly2-p6c-Q4_K_M.gguf`, `--spec-draft-n-ubatch 512 --spec-draft-n-max 6 --spec-draft-n-min 1`, `thinking=low`:
 
@@ -370,3 +370,18 @@ QSA indexer cache at 262k drops from **`4,608.0 MiB`** (`4,096.0 MiB` `f32` `mem
 | 65,536 | 50% | 65,714 | 812.72 t/s | 856.96 t/s | 846.46 t/s | 53.17 t/s | 4.50 | 28,908 / 3,587 MiB | 80.1s | PASS (`DENEB-7193`) |
 | 196,608 | 67% | 196,439 | 726.02 t/s | 759.15 t/s | **794.42 t/s** | 47.72 t/s | 4.33 | 28,914 / 3,581 MiB | 251.0s | PASS (`SIRIUS-8065`) |
 | 256,000 | 50% | 255,832 | 705.97 t/s | 755.60 t/s | **771.53 t/s** | 49.84 t/s | 4.29 | **28,928 / 3,567 MiB** | 338.7s | PASS (`POLARIS-3947`) |
+
+---
+
+## Patch `0027` Verification (2026-12-10, V100 32GB GPU 0)
+
+- **Scope:** Deduplicate DFly2 unfused source weights in VRAM (`create_tensor_cpu()` using plain readable CPU buffer type directly so `dfly2_weight_is_readable()` succeeds on CPU-only / `--no-host` and `--no-mmap` avoids `CUDA_Host` pinning) when `dfly2_init_lm_head()` fuses them into `buf_dfly2_lm_head`.
+- **Clean patch series:** All 27 patches (`0001`–`0027`) applied cleanly via `git am` onto upstream `a105b1924` (`27` commits, exit `0`).
+- **Unit test:** `CUDA_VISIBLE_DEVICES=0 ./test-qsa-sidecar` — **PASS (`OK`)**, max logit diff `0` on budget-above-context / rollback / state restore / embedding input.
+- **262k VRAM (`-c 262144 -b 2048 -ub 1024 -ctk q8_0 -ctv q8_0 -fa on -np 1`):**
+  - `DFly2 Q4_K_M`: `CUDA0 model buffer` `1,200.31 → 435.18 MiB` (**`-765.13 MiB`**), idle `27,402 → 26,636 MiB` (`-766 MiB`), 5.6k live `28,446 → 27,654 MiB` (`-792 MiB`), 32k live **`27,776 MiB` used / `4,719 MiB` (`4.61 GiB`) free**, `PP(32,718) = 880.49 t/s`, Needle `VEGA-4812` **PASS**.
+  - `DFly2 Q8_0`: `CUDA0 model buffer` `2,179.02 → 723.15 MiB` (**`-1,455.87 MiB`**), idle **`27,614 MiB`** (`26.97 GiB`).
+- **Base Dense vs QSA vs MTP compute buffer audit (262k, `q8_0` KV + FA):**
+  - Base Dense (`-ub 1024`): `1,736.04 MiB` (`1,024.00 MiB` CUDA FA `f16_extra` 1-layer `q8_0→f16` scratch + `512.00 MiB` `kq_mask` + `~200 MiB` act); at `-ub 128`, `1,113.01 MiB` (`f16_extra` is `n_ctx`-bound).
+  - QSA (`-ub 1024`): `306.56 MiB` (avoids both `f16_extra` and full `kq_mask` via sparse `kv_union_rows`).
+  - Built-in MTP (`--spec-draft-n-ubatch 128`, F16 draft KV): draft compute `648.03 → 81.00 MiB` (`-567.03 MiB`), idle `26,618 MiB`; quantizing 1-layer MTP KV to `q8_0` triggers `+1,027 MiB` draft compute (`81 → 1,108 MiB`, net `+547 MiB`).

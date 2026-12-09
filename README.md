@@ -1,7 +1,7 @@
 # llama.cpp-qsa-sidecar
 
 > **Research Preview** — Clean patch series (`0001`–`0027`) on upstream [`ggml-org/llama.cpp` `b13004` (`a105b1924`)](https://github.com/ggml-org/llama.cpp/commit/a105b1924) adding **Qwen Sparse Attention (QSA)** ([arXiv:2608.30320](https://arxiv.org/abs/2608.30320)), **DFly2** ([arXiv:2611.34776](https://arxiv.org/abs/2611.34776)), and opt-in **DMTP** ([arXiv:2611.37561](https://arxiv.org/abs/2611.37561)) sidecar speculative decoding for **`Qwen3.8-27B`**.  
-> **Honest status:** On a single V100 32GB, DFly2 delivers **1.46×–1.52×** over QSA baseline with **0 MiB draft KV** and **0 ms draft prefill** (`27.1 GiB` live VRAM at full **262k** context (`4.6 GiB` free)), while Qwen3.8's built-in **MTP (`blk.64`)** remains faster today (**1.68×–1.76×**, zero extra drafter weights).
+> **Honest status:** On a single V100 32GB, DFly2 delivers **1.46×–1.52×** over QSA baseline with **0 MiB draft KV** and **0 ms draft prefill** (`27.1 GiB` live VRAM at 32k in a **262k** context (`4.6 GiB` free, Patch `0027`)), while Qwen3.8's built-in **MTP (`blk.64`)** remains faster today (**1.68×–1.76×**, zero extra drafter weights).
 
 ![262k Speed & VRAM Overview](assets/dfly2_262k_overview.png)
 
@@ -34,19 +34,19 @@ Pair with an **unmerged dense `Qwen3.8-27B` GGUF** (e.g. [`unsloth/Qwen3.8-27B-G
 ./build/bin/llama-server -m Qwen3.8-27B-UD-Q4_K_M.gguf \
   --qsa-indexer qsa-indexer-v2-q8_0.gguf \
   --spec-type draft-dfly2 -md dfly2-p6c-Q4_K_M.gguf -ngld 99 \
-  --spec-draft-n-max 3 -c 40960 -ctk q8_0 -ctv q8_0 -ngl 99 -np 1 -fa 1
+  --spec-draft-n-max 3 -c 40960 -ctk q8_0 -ctv q8_0 -ngl 99 -np 1 -fa on
 
 # 2) QSA + Built-in MTP (fastest today; only needs the 55.7 MB indexer)
 ./build/bin/llama-server -m Qwen3.8-27B-UD-Q4_K_M.gguf \
   --qsa-indexer qsa-indexer-v2-q8_0.gguf \
   --spec-type draft-mtp --spec-draft-n-max 3 --spec-draft-n-ubatch 128 \
-  -c 40960 -ctk q8_0 -ctv q8_0 -ngl 99 -np 1 -fa 1
+  -c 40960 -ctk q8_0 -ctv q8_0 -ngl 99 -np 1 -fa on
 
 # 3) Opt-in DMTP hybrid (blk.64 MTP slot 1 + DFly2 slots 2..N)
 LLAMA_DFLY2_DMTP=1 ./build/bin/llama-server -m Qwen3.8-27B-UD-Q4_K_M.gguf \
   --qsa-indexer qsa-indexer-v2-q8_0.gguf \
   --spec-type draft-dfly2 -md dfly2-p6c-Q4_K_M.gguf -ngld 99 \
-  --spec-draft-n-max 3 -c 40960 -ctk q8_0 -ctv q8_0 -ngl 99 -np 1 -fa 1
+  --spec-draft-n-max 3 --spec-draft-n-ubatch 128 -c 40960 -ctk q8_0 -ctv q8_0 -ngl 99 -np 1 -fa on
 ```
 
 *(For full **262k** context on a single 32 GB GPU, use `-c 262144 -b 2048 -ub 1024`. Passing a merged QSA GGUF with `--qsa-indexer` is rejected at load time; strip it first with `scripts/qsa-strip-indexer.py` **without** `--drop-nextn` if using MTP/DMTP.)*
@@ -61,7 +61,7 @@ LLAMA_DFLY2_DMTP=1 ./build/bin/llama-server -m Qwen3.8-27B-UD-Q4_K_M.gguf \
 ---
 
 <details>
-<summary><b>Patch Series (`0001`–`0026`, Base `b13004` / `a105b1924`)</b></summary>
+<summary><b>Patch Series (`0001`–`0027`, Base `b13004` / `a105b1924`)</b></summary>
 
 | Patch | Summary |
 |---|---|
@@ -113,25 +113,26 @@ LLAMA_DFLY2_DMTP=1 ./build/bin/llama-server -m Qwen3.8-27B-UD-Q4_K_M.gguf \
 <details>
 <summary><b>Detailed Benchmarks: 262k VRAM Breakdown, 8k / 27.4k &amp; Patch `0021` A/B</b></summary>
 
-### 262k VRAM Breakdown (`0025` → `0026`, Single V100 32GB GPU 0, `-c 262144 -b 2048 -ub 1024 -ctk q8_0 -ctv q8_0 -fa on -np 1`)
+### 262k VRAM Breakdown (`0025` → `0026` → `0027`, Single V100 32GB GPU 0, `-c 262144 -b 2048 -ub 1024 -ctk q8_0 -ctv q8_0 -fa on -np 1`)
 
-| Component | Patch `0025` | Patch `0026` | Delta / Notes |
-|---|---:|---:|---|
-| Base model weights (`Q4_K_M`, CUDA0) | 14,774.5 MiB | 14,774.5 MiB | 64L trunk (`682.0 MiB` CPU-mapped) |
-| Attention KV cache (`262,144`, `q8_0` K+V) | 8,704.0 MiB | 8,704.0 MiB | 16 QSA full-attention layers |
-| Recurrent state (`RS`, 48 DeltaNet layers) | 173.4 MiB | 173.4 MiB | Constant w.r.t. context |
-| QSA indexer cache (`mem_idx` `q8_0` + `blk_k` `f16`) | 800.5 MiB | 800.5 MiB | `544.0` + `256.5 MiB` (`-82.6%` vs `0022`) |
-| DFly2 drafter (`Q4_K_M` weights + compute) | ~1,228 MiB | ~1,228 MiB | `0 MiB` draft KV (`28.1 MiB` compute) |
-| **Target CUDA0 compute buffer (`graph_reserve`)** | **2,013.6 MiB** | **306.6 MiB** | **`-1,707.0 MiB` (`-84.8%`)** |
-| **Host pinned compute buffer (`CUDA_Host`)** | **340.1 MiB** | **83.6 MiB** | **`-256.5 MiB` (`-75.4%`)** |
-| **Live total VRAM @ 256k (`nvidia-smi`)** | **32,124 MiB** | **28,928 MiB** | **`-3,196 MiB` (`3,567 MiB` free)** |
+| Component | Patch `0025` | Patch `0026` | Patch `0027` | Delta / Notes |
+|---|---:|---:|---:|---|
+| Base model + QSA indexer (`Q4_K_M`, CUDA0) | 14,727.6 MiB | 14,727.6 MiB | 14,727.6 MiB | `14,674.5` trunk + `53.2` QSA indexer (`682.0 MiB` CPU-mapped) |
+| Attention KV cache (`262,144`, `q8_0` K+V) | 8,704.0 MiB | 8,704.0 MiB | 8,704.0 MiB | 16 QSA full-attention layers |
+| Recurrent state (`RS`, 48 DeltaNet layers + DFly2) | 173.4 MiB | 173.4 MiB | 173.4 MiB | Constant w.r.t. context |
+| QSA indexer cache (`mem_idx` `q8_0` + `blk_k` `f16`) | 801.5 MiB | 801.5 MiB | 801.5 MiB | `544.0` + `256.5` + `1.0 MiB` (`-82.6%` vs `0022`) |
+| **DFly2 drafter (`Q4_K_M` model + fused `lm_head`)** | 2,290.4 MiB | 2,290.4 MiB | **1,525.3 MiB** | **`-765.1 MiB` dedup (`435.2` + `1,090.1 MiB`), `0 MiB` draft KV** |
+| DFly2 state/inp + compute (`layer_inp_dev` + sched) | 68.1 MiB | 68.1 MiB | 68.1 MiB | `40.0` + `28.1 MiB` |
+| **Target CUDA0 compute buffer (`graph_reserve`)** | **2,013.6 MiB** | **306.6 MiB** | **306.6 MiB** | **`-1,707.0 MiB` (`-84.8%`)** |
+| **Host pinned compute buffer (`CUDA_Host`)** | **340.1 MiB** | **83.6 MiB** | **83.6 MiB** | **`-256.5 MiB` (`-75.4%`)** |
+| **Live total VRAM (`nvidia-smi`)** | **32,124 MiB** *(256k)* | **28,928 MiB** *(256k)* | **27,776 MiB** *(32k)* | **Patch `0027`: `4,719 MiB` (`4.61 GiB`) free (`26,636 MiB` idle)** |
 
 > **262k Compute Buffer Note (`Base Dense` vs `QSA` vs `MTP`):**
 > - **Base Dense (`1,736.0 MiB` at `-ub 1024`, `1,113.0 MiB` at `-ub 128`):** `1,024.0 MiB` is `f16_extra` (`ggml_cuda_flash_attn_ext_get_f16_extra_data()` in `fattn.cu` / `fattn-common.cuh` — shared across all CUDA GPUs, dequantizing 1 full 262k layer of `q8_0` K+V into F16 scratch, `512 + 512 MiB`), plus `512.0 MiB` `kq_mask` (`[262144, 1024]` F16) and `~200 MiB` activations. Because `f16_extra` scales with `n_ctx` (not `n_ubatch`), lowering `-ub 128` still leaves `1,113.0 MiB`.
 > - **QSA (`306.6 MiB`):** `src/models/qsa.cpp` gathers and casts only sparse `kv_union_rows` to F16 before `build_attn_mha`, avoiding both the `1,024 MiB` full-context `f16_extra` and the `512 MiB` full-context `kq_mask`.
-> - **Built-in MTP:** Use `--spec-draft-n-ubatch 128` (`648 → 81 MiB` draft compute) with **F16 draft KV** (default). Quantizing 1-layer MTP KV to `q8_0` saves `480 MiB` of KV (`1,024 → 544 MiB`) but triggers `+1,024 MiB` `f16_extra` in draft compute (`81 → 1,108 MiB`), increasing total VRAM by `+544 MiB`.
+> - **Built-in MTP:** Use `--spec-draft-n-ubatch 128` (`648 → 81 MiB` draft compute) with **F16 draft KV** (default). Quantizing 1-layer MTP KV to `q8_0` saves `480 MiB` of KV (`1,024 → 544 MiB`) but triggers `+1,024 MiB` `f16_extra` in draft compute (`81 → 1,108 MiB`), increasing total VRAM by `+547 MiB` (`+1,027 - 480`).
 
-### 262k Sweep (`llama-server`, QSA + DFly2 `Q4_K_M`, `thinking=low`)
+### 262k Sweep (`llama-server`, QSA + DFly2 `Q4_K_M`, `thinking=low`, Patches `0024`–`0026` pre-`0027` dedup)
 
 | Context (PromptN) | `0024` PP | `0025` PP | `0026` PP | `0026` TG | `0026` VRAM (Used / Free) | Needle |
 |---|---:|---:|---:|---:|---:|:---:|
@@ -141,7 +142,7 @@ LLAMA_DFLY2_DMTP=1 ./build/bin/llama-server -m Qwen3.8-27B-UD-Q4_K_M.gguf \
 | 256k (`255,832`) | 705.97 t/s | 755.60 t/s | **771.53 t/s** | 49.84 t/s | **28,928 / 3,567 MiB** | PASS (`POLARIS-3947`) |
 | **32k → 256k Decay** | `-16.3%` | `-14.2%` | **`-10.7%`** | — | Flat (`+54 MiB` across 224k) | **4/4 PASS** |
 
-### 8k &amp; 27.4k Benchmarks (V100 32GB, `qsa-indexer-v2-q8_0.gguf`, greedy)
+### 8k &amp; 27.4k Benchmarks (V100 32GB, `qsa-indexer-v2-q8_0.gguf`, greedy, Patches `0016`–`0019` pre-`0021` lossless union)
 
 | Configuration | Short 8k Avg (`math / code / ja`) | Short Speedup | Long 27.4k (`-c 40960`, `q8_0` KV) | Long Speedup | Needle `AURORA-9421` |
 |---|---:|---:|---:|---:|:---:|

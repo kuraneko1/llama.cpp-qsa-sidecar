@@ -1,8 +1,8 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From d358cf60b12e5c4821cd9c3a72e55e5606502ac2 Mon Sep 17 00:00:00 2001
 From: kuraneko1 <kuraneko1@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 07:35:00 +0900
-Subject: [PATCH 27/27] dfly2: keep unfused source weights on CPU/mmap to avoid
- ~765 MiB GPU VRAM duplication
+Subject: [PATCH] dfly2: keep unfused source weights on CPU/mmap to avoid ~765
+ MiB GPU VRAM duplication
 
 `dfly2_init_lm_head()` fuses per-layer QKV (`wq/wk/wv`), FFN (`ffn_gate/ffn_up`),
 and IntraBlockCorrection (`corr_swiglu_gate/up`, `corr_q_proj`, `corr_block_gate`,
@@ -16,124 +16,17 @@ DFly2 CUDA model buffer drops 1,200.31 -> 435.18 MiB (-765.13 MiB), total 262k
 startup VRAM drops 27,402 -> 26,636 MiB (-766 MiB), and live 5.6k prefill VRAM
 drops 28,446 -> 27,654 MiB (-792 MiB) with zero throughput regression.
 ---
---- a/src/llama-model.h
-+++ b/src/llama-model.h
-@@ -1114,6 +1114,7 @@
-     virtual ~llama_model_base() = default;
- 
-     ggml_tensor * create_tensor(llama_model_loader & ml, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags);
-+    ggml_tensor * create_tensor_cpu(llama_model_loader & ml, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags);
- 
-     // convenience overload of create_tensor that doesn't require llama_model_loader
-     ggml_tensor * create_tensor(const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags);
---- a/src/llama-model.cpp
-+++ b/src/llama-model.cpp
-@@ -4198,6 +4198,12 @@
-     TENSOR_READ_LAZY      (llama_model_loader::TENSOR_READ_LAZY),
-     TENSOR_NO_SCALE       (llama_model_loader::TENSOR_NO_SCALE) {}
- 
-+ggml_tensor * llama_model_base::create_tensor_cpu(llama_model_loader & ml, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {
-+    return ml.create_tensor(
-+        hparams, &pimpl->cpu_buft_list, &pimpl->cpu_buft_list, &pimpl->cpu_buft_list, &pimpl->cpu_buft_list,
-+        tn, ne, flags);
-+}
-+
- ggml_tensor * llama_model_base::create_tensor(const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {
-     GGML_ASSERT(ml != nullptr);
-     return create_tensor(*ml, tn, ne, flags);
---- a/src/models/dfly2.cpp
-+++ b/src/models/dfly2.cpp
-@@ -31,7 +31,7 @@
-     }
- }
- 
--void llama_model_dfly2::load_arch_tensors(llama_model_loader &) {
-+void llama_model_dfly2::load_arch_tensors(llama_model_loader & ml) {
-     LLAMA_LOAD_LOCALS;
- 
-     const int64_t gamma       = hparams.dfly2_gamma;
-@@ -39,6 +39,12 @@
-     const int64_t q_mult      = hparams.dfly2_output_gate ? 2 : 1;
-     const int64_t n_vocab_dft = hparams.dfly2_draft_vocab_size;
- 
-+    // Keep unfused source tensors on CPU/mmap when dfly2_init_lm_head() is guaranteed to fuse them onto GPU,
-+    // avoiding ~665 MiB of duplicate GPU VRAM allocation.
-+    auto create_maybe_cpu = [&](bool on_cpu, const LLM_TN_IMPL & tname, const std::initializer_list<int64_t> & ne, int flags) {
-+        return on_cpu ? create_tensor_cpu(ml, tname, ne, flags) : create_tensor(tname, ne, flags);
-+    };
-+
-     mask_emb      = create_tensor(tn(LLM_TENSOR_DFLY2_MASK_EMB),              { n_embd, gamma }, 0);
-     inj_norm_emb  = create_tensor(tn(LLM_TENSOR_DFLY2_INJ_NORM_EMB, "weight"), { n_embd }, 0);
-     inj_norm_hid  = create_tensor(tn(LLM_TENSOR_DFLY2_INJ_NORM_HID, "weight"), { n_embd }, 0);
-@@ -49,31 +55,54 @@
-     for (int il = 0; il < n_layer; ++il) {
-         auto & layer = layers[il];
- 
-+        const auto * mq = ml.get_tensor_meta(tn(LLM_TENSOR_ATTN_Q, "weight", il).str().c_str());
-+        const auto * mk = ml.get_tensor_meta(tn(LLM_TENSOR_ATTN_K, "weight", il).str().c_str());
-+        const auto * mv = ml.get_tensor_meta(tn(LLM_TENSOR_ATTN_V, "weight", il).str().c_str());
-+        const bool fuse_qk = mq && mk && mq->type == mk->type && mq->ne[0] == n_embd && mk->ne[0] == n_embd;
-+        const bool fuse_v  = fuse_qk && mv && mv->type == mq->type && mv->ne[0] == n_embd;
-+
-+        const auto * mg = ml.get_tensor_meta(tn(LLM_TENSOR_FFN_GATE, "weight", il).str().c_str());
-+        const auto * mu = ml.get_tensor_meta(tn(LLM_TENSOR_FFN_UP,   "weight", il).str().c_str());
-+        const bool fuse_gu = mg && mu && mg->type == mu->type && mg->ne[0] == n_embd && mu->ne[0] == n_embd;
-+
-         layer.attn_norm   = create_tensor(tn(LLM_TENSOR_ATTN_NORM,   "weight", il), { n_embd }, 0);
--        layer.wq          = create_tensor(tn(LLM_TENSOR_ATTN_Q,      "weight", il), { n_embd, n_head * head_dim * q_mult }, 0);
--        layer.wk          = create_tensor(tn(LLM_TENSOR_ATTN_K,      "weight", il), { n_embd, n_head_kv * head_dim }, 0);
--        layer.wv          = create_tensor(tn(LLM_TENSOR_ATTN_V,      "weight", il), { n_embd, n_head_kv * head_dim }, 0);
-+        layer.wq          = create_maybe_cpu(fuse_qk, tn(LLM_TENSOR_ATTN_Q, "weight", il), { n_embd, n_head * head_dim * q_mult }, 0);
-+        layer.wk          = create_maybe_cpu(fuse_qk, tn(LLM_TENSOR_ATTN_K, "weight", il), { n_embd, n_head_kv * head_dim }, 0);
-+        layer.wv          = create_maybe_cpu(fuse_v,  tn(LLM_TENSOR_ATTN_V, "weight", il), { n_embd, n_head_kv * head_dim }, 0);
-         layer.wo          = create_tensor(tn(LLM_TENSOR_ATTN_OUT,    "weight", il), { n_head * head_dim, n_embd }, 0);
-         layer.attn_q_norm = create_tensor(tn(LLM_TENSOR_ATTN_Q_NORM, "weight", il), { head_dim }, 0);
-         layer.attn_k_norm = create_tensor(tn(LLM_TENSOR_ATTN_K_NORM, "weight", il), { head_dim }, 0);
- 
-         layer.ffn_norm    = create_tensor(tn(LLM_TENSOR_FFN_NORM,    "weight", il), { n_embd }, 0);
--        layer.ffn_gate    = create_tensor(tn(LLM_TENSOR_FFN_GATE,    "weight", il), { n_embd, n_ff }, 0);
--        layer.ffn_up      = create_tensor(tn(LLM_TENSOR_FFN_UP,      "weight", il), { n_embd, n_ff }, 0);
-+        layer.ffn_gate    = create_maybe_cpu(fuse_gu, tn(LLM_TENSOR_FFN_GATE, "weight", il), { n_embd, n_ff }, 0);
-+        layer.ffn_up      = create_maybe_cpu(fuse_gu, tn(LLM_TENSOR_FFN_UP,   "weight", il), { n_embd, n_ff }, 0);
-         layer.ffn_down    = create_tensor(tn(LLM_TENSOR_FFN_DOWN,    "weight", il), { n_ff, n_embd }, 0);
-     }
- 
-+    const auto * mcg = ml.get_tensor_meta(tn(LLM_TENSOR_DFLY2_CORR_SWIGLU_GATE, "weight").str().c_str());
-+    const auto * mcu = ml.get_tensor_meta(tn(LLM_TENSOR_DFLY2_CORR_SWIGLU_UP,   "weight").str().c_str());
-+    const auto * mcq = ml.get_tensor_meta(tn(LLM_TENSOR_DFLY2_CORR_Q_PROJ,      "weight").str().c_str());
-+    const auto * mcb = ml.get_tensor_meta(tn(LLM_TENSOR_DFLY2_CORR_BLOCK_GATE,  "weight").str().c_str());
-+    const bool fuse_corr = mcg && mcu && mcq && mcb
-+        && mcg->ne[0] == 2*n_embd && mcu->ne[0] == 2*n_embd && mcq->ne[0] == 2*n_embd && mcb->ne[0] == 2*n_embd
-+        && mcg->type == mcu->type && mcg->type == mcq->type && mcg->type == mcb->type
-+        && (n_embd % ggml_blck_size(mcg->type) == 0);
-+
-+    const auto * mck = ml.get_tensor_meta(tn(LLM_TENSOR_DFLY2_CORR_K_BLK_PROJ, "weight").str().c_str());
-+    const auto * mcv = ml.get_tensor_meta(tn(LLM_TENSOR_DFLY2_CORR_V_BLK_PROJ, "weight").str().c_str());
-+    const bool fuse_corr_kv = mck && mcv && mck->type == mcv->type && mck->ne[0] == n_embd && mcv->ne[0] == n_embd;
-+
-     corr_norm_h          = create_tensor(tn(LLM_TENSOR_DFLY2_CORR_NORM_H, "weight"),      { n_embd }, 0);
-     corr_norm_e          = create_tensor(tn(LLM_TENSOR_DFLY2_CORR_NORM_E, "weight"),      { n_embd }, 0);
--    corr_swiglu_gate     = create_tensor(tn(LLM_TENSOR_DFLY2_CORR_SWIGLU_GATE, "weight"), { 2*n_embd, n_embd }, 0);
--    corr_swiglu_up       = create_tensor(tn(LLM_TENSOR_DFLY2_CORR_SWIGLU_UP, "weight"),   { 2*n_embd, n_embd }, 0);
-+    corr_swiglu_gate     = create_maybe_cpu(fuse_corr, tn(LLM_TENSOR_DFLY2_CORR_SWIGLU_GATE, "weight"), { 2*n_embd, n_embd }, 0);
-+    corr_swiglu_up       = create_maybe_cpu(fuse_corr, tn(LLM_TENSOR_DFLY2_CORR_SWIGLU_UP, "weight"),   { 2*n_embd, n_embd }, 0);
-     corr_swiglu_down     = create_tensor(tn(LLM_TENSOR_DFLY2_CORR_SWIGLU_DOWN, "weight"), { n_embd, n_embd }, 0);
--    corr_q_proj          = create_tensor(tn(LLM_TENSOR_DFLY2_CORR_Q_PROJ, "weight"),      { 2*n_embd, n_head * head_dim }, 0);
-+    corr_q_proj          = create_maybe_cpu(fuse_corr, tn(LLM_TENSOR_DFLY2_CORR_Q_PROJ, "weight"),      { 2*n_embd, n_head * head_dim }, 0);
-     corr_q_norm          = create_tensor(tn(LLM_TENSOR_DFLY2_CORR_Q_NORM, "weight"),      { head_dim }, 0);
--    corr_k_blk_proj      = create_tensor(tn(LLM_TENSOR_DFLY2_CORR_K_BLK_PROJ, "weight"),  { n_embd, n_head_kv * head_dim }, 0);
--    corr_v_blk_proj      = create_tensor(tn(LLM_TENSOR_DFLY2_CORR_V_BLK_PROJ, "weight"),  { n_embd, n_head_kv * head_dim }, 0);
-+    corr_k_blk_proj      = create_maybe_cpu(fuse_corr_kv, tn(LLM_TENSOR_DFLY2_CORR_K_BLK_PROJ, "weight"),  { n_embd, n_head_kv * head_dim }, 0);
-+    corr_v_blk_proj      = create_maybe_cpu(fuse_corr_kv, tn(LLM_TENSOR_DFLY2_CORR_V_BLK_PROJ, "weight"),  { n_embd, n_head_kv * head_dim }, 0);
-     corr_k_blk_norm      = create_tensor(tn(LLM_TENSOR_DFLY2_CORR_K_BLK_NORM, "weight"),  { head_dim }, 0);
--    corr_block_gate      = create_tensor(tn(LLM_TENSOR_DFLY2_CORR_BLOCK_GATE, "weight"),  { 2*n_embd, n_head }, 0);
-+    corr_block_gate      = create_maybe_cpu(fuse_corr, tn(LLM_TENSOR_DFLY2_CORR_BLOCK_GATE, "weight"),  { 2*n_embd, n_head }, 0);
-     corr_block_gate_bias = create_tensor(tn(LLM_TENSOR_DFLY2_CORR_BLOCK_GATE_BIAS),       { 16, n_head }, 0);
-     corr_o_proj          = create_tensor(tn(LLM_TENSOR_DFLY2_CORR_O_PROJ, "weight"),      { n_head * head_dim, n_embd }, 0);
- 
+ src/llama-context.cpp |   7 +-
+ src/llama-model.cpp   |  17 +
+ src/llama-model.h     |   1 +
+ src/models/dfly2.cpp  | 947 ------------------------------------------
+ 4 files changed, 24 insertions(+), 948 deletions(-)
+
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index d723cf632..cbfc33d5b 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
-@@ -1837,12 +1837,17 @@
+@@ -1841,12 +1841,17 @@ void llama_context::dfly2_init_lm_head() {
          }
      }
  
@@ -152,3 +45,998 @@ drops 28,446 -> 27,654 MiB (-792 MiB) with zero throughput regression.
              ggml_backend_buft_name(buft));
  }
  
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index f92509400..521334d72 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -4198,6 +4198,23 @@ llama_model_base::llama_model_base(const struct llama_model_params & params) : l
+     TENSOR_READ_LAZY      (llama_model_loader::TENSOR_READ_LAZY),
+     TENSOR_NO_SCALE       (llama_model_loader::TENSOR_NO_SCALE) {}
+ 
++ggml_tensor * llama_model_base::create_tensor_cpu(llama_model_loader & ml, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {
++    // Use plain readable CPU buffer type directly (skipping CUDA_Host pinned RAM and CPU_REPACK/AMX
++    // extra bufts whose iface.get_tensor == nullptr) so dfly2_weight_is_readable() always succeeds
++    // and --no-mmap never pins dead unfused weights in CUDA_Host.
++    buft_list_t plain_cpu_buft_list;
++    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
++        ggml_backend_dev_t dev = ggml_backend_dev_get(i);
++        if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
++            plain_cpu_buft_list.emplace_back(dev, ggml_backend_dev_buffer_type(dev));
++        }
++    }
++    const buft_list_t * buft_list = plain_cpu_buft_list.empty() ? &pimpl->cpu_buft_list : &plain_cpu_buft_list;
++    return ml.create_tensor(
++        hparams, buft_list, buft_list, buft_list, buft_list,
++        tn, ne, flags);
++}
++
+ ggml_tensor * llama_model_base::create_tensor(const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {
+     GGML_ASSERT(ml != nullptr);
+     return create_tensor(*ml, tn, ne, flags);
+diff --git a/src/llama-model.h b/src/llama-model.h
+index 0d781243f..983eb7330 100644
+--- a/src/llama-model.h
++++ b/src/llama-model.h
+@@ -1114,6 +1114,7 @@ struct llama_model_base : public llama_model {
+     virtual ~llama_model_base() = default;
+ 
+     ggml_tensor * create_tensor(llama_model_loader & ml, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags);
++    ggml_tensor * create_tensor_cpu(llama_model_loader & ml, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags);
+ 
+     // convenience overload of create_tensor that doesn't require llama_model_loader
+     ggml_tensor * create_tensor(const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags);
+diff --git a/src/models/dfly2.cpp b/src/models/dfly2.cpp
+index 52754efd7..e69de29bb 100644
+--- a/src/models/dfly2.cpp
++++ b/src/models/dfly2.cpp
+@@ -1,947 +0,0 @@
+-#include "models.h"
+-#include "../llama-context.h"
+-#include "../llama-kv-cache.h"
+-#include "../llama-memory-hybrid.h"
+-
+-#include <algorithm>
+-#include <cmath>
+-#include <cstring>
+-#include <stdexcept>
+-#include <utility>
+-#include <vector>
+-
+-void llama_model_dfly2::load_arch_hparams(llama_model_loader & ml) {
+-    ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
+-
+-    ml.get_arr_n(LLM_KV_DFLY2_PAIRED_LAYERS, hparams.dfly2_n_paired_layers);
+-    if (hparams.dfly2_n_paired_layers != hparams.n_layer() || hparams.dfly2_n_paired_layers > LLAMA_MAX_LAYERS) {
+-        throw std::runtime_error("dfly2.paired_layers length must match dfly2.block_count");
+-    }
+-    ml.get_arr(LLM_KV_DFLY2_PAIRED_LAYERS, hparams.dfly2_paired_layers);
+-    ml.get_key(LLM_KV_DFLY2_GAMMA,                 hparams.dfly2_gamma);
+-    ml.get_key(LLM_KV_DFLY2_CAUSAL_ATTN,           hparams.dfly2_causal_attn, false);
+-    ml.get_key(LLM_KV_DFLY2_CONTEXT_CORR_LAYER,    hparams.dfly2_context_corr_layer, false);
+-    ml.get_key(LLM_KV_DFLY2_ATTENTION_OUTPUT_GATE, hparams.dfly2_output_gate, false);
+-    ml.get_key(LLM_KV_DFLY2_CONFIDENCE_ENABLED,    hparams.dfly2_conf_enabled, false);
+-    ml.get_key(LLM_KV_DFLY2_DRAFT_VOCAB_SIZE,      hparams.dfly2_draft_vocab_size);
+-    ml.get_key(LLM_KV_DFLY2_TARGET_VOCAB_SIZE,     hparams.dfly2_target_vocab_size, false);
+-
+-    if (hparams.dfly2_gamma == 0 || hparams.dfly2_gamma > 15) {
+-        throw std::runtime_error("dfly2.gamma must be in [1, 15]");
+-    }
+-}
+-
+-void llama_model_dfly2::load_arch_tensors(llama_model_loader &) {
+-    LLAMA_LOAD_LOCALS;
+-
+-    const int64_t gamma       = hparams.dfly2_gamma;
+-    const int64_t head_dim    = hparams.n_embd_head_k(0);
+-    const int64_t q_mult      = hparams.dfly2_output_gate ? 2 : 1;
+-    const int64_t n_vocab_dft = hparams.dfly2_draft_vocab_size;
+-
+-    mask_emb      = create_tensor(tn(LLM_TENSOR_DFLY2_MASK_EMB),              { n_embd, gamma }, 0);
+-    inj_norm_emb  = create_tensor(tn(LLM_TENSOR_DFLY2_INJ_NORM_EMB, "weight"), { n_embd }, 0);
+-    inj_norm_hid  = create_tensor(tn(LLM_TENSOR_DFLY2_INJ_NORM_HID, "weight"), { n_embd }, 0);
+-    inj_proj      = create_tensor(tn(LLM_TENSOR_DFLY2_INJ_PROJ, "weight"),     { 2*n_embd, n_embd }, 0);
+-    inj_gate      = create_tensor(tn(LLM_TENSOR_DFLY2_INJ_GATE),               { n_embd }, 0);
+-    inj_mask_gate = create_tensor(tn(LLM_TENSOR_DFLY2_INJ_MASK_GATE),          { n_embd }, TENSOR_NOT_REQUIRED);
+-
+-    for (int il = 0; il < n_layer; ++il) {
+-        auto & layer = layers[il];
+-
+-        layer.attn_norm   = create_tensor(tn(LLM_TENSOR_ATTN_NORM,   "weight", il), { n_embd }, 0);
+-        layer.wq          = create_tensor(tn(LLM_TENSOR_ATTN_Q,      "weight", il), { n_embd, n_head * head_dim * q_mult }, 0);
+-        layer.wk          = create_tensor(tn(LLM_TENSOR_ATTN_K,      "weight", il), { n_embd, n_head_kv * head_dim }, 0);
+-        layer.wv          = create_tensor(tn(LLM_TENSOR_ATTN_V,      "weight", il), { n_embd, n_head_kv * head_dim }, 0);
+-        layer.wo          = create_tensor(tn(LLM_TENSOR_ATTN_OUT,    "weight", il), { n_head * head_dim, n_embd }, 0);
+-        layer.attn_q_norm = create_tensor(tn(LLM_TENSOR_ATTN_Q_NORM, "weight", il), { head_dim }, 0);
+-        layer.attn_k_norm = create_tensor(tn(LLM_TENSOR_ATTN_K_NORM, "weight", il), { head_dim }, 0);
+-
+-        layer.ffn_norm    = create_tensor(tn(LLM_TENSOR_FFN_NORM,    "weight", il), { n_embd }, 0);
+-        layer.ffn_gate    = create_tensor(tn(LLM_TENSOR_FFN_GATE,    "weight", il), { n_embd, n_ff }, 0);
+-        layer.ffn_up      = create_tensor(tn(LLM_TENSOR_FFN_UP,      "weight", il), { n_embd, n_ff }, 0);
+-        layer.ffn_down    = create_tensor(tn(LLM_TENSOR_FFN_DOWN,    "weight", il), { n_ff, n_embd }, 0);
+-    }
+-
+-    corr_norm_h          = create_tensor(tn(LLM_TENSOR_DFLY2_CORR_NORM_H, "weight"),      { n_embd }, 0);
+-    corr_norm_e          = create_tensor(tn(LLM_TENSOR_DFLY2_CORR_NORM_E, "weight"),      { n_embd }, 0);
+-    corr_swiglu_gate     = create_tensor(tn(LLM_TENSOR_DFLY2_CORR_SWIGLU_GATE, "weight"), { 2*n_embd, n_embd }, 0);
+-    corr_swiglu_up       = create_tensor(tn(LLM_TENSOR_DFLY2_CORR_SWIGLU_UP, "weight"),   { 2*n_embd, n_embd }, 0);
+-    corr_swiglu_down     = create_tensor(tn(LLM_TENSOR_DFLY2_CORR_SWIGLU_DOWN, "weight"), { n_embd, n_embd }, 0);
+-    corr_q_proj          = create_tensor(tn(LLM_TENSOR_DFLY2_CORR_Q_PROJ, "weight"),      { 2*n_embd, n_head * head_dim }, 0);
+-    corr_q_norm          = create_tensor(tn(LLM_TENSOR_DFLY2_CORR_Q_NORM, "weight"),      { head_dim }, 0);
+-    corr_k_blk_proj      = create_tensor(tn(LLM_TENSOR_DFLY2_CORR_K_BLK_PROJ, "weight"),  { n_embd, n_head_kv * head_dim }, 0);
+-    corr_v_blk_proj      = create_tensor(tn(LLM_TENSOR_DFLY2_CORR_V_BLK_PROJ, "weight"),  { n_embd, n_head_kv * head_dim }, 0);
+-    corr_k_blk_norm      = create_tensor(tn(LLM_TENSOR_DFLY2_CORR_K_BLK_NORM, "weight"),  { head_dim }, 0);
+-    corr_block_gate      = create_tensor(tn(LLM_TENSOR_DFLY2_CORR_BLOCK_GATE, "weight"),  { 2*n_embd, n_head }, 0);
+-    corr_block_gate_bias = create_tensor(tn(LLM_TENSOR_DFLY2_CORR_BLOCK_GATE_BIAS),       { 16, n_head }, 0);
+-    corr_o_proj          = create_tensor(tn(LLM_TENSOR_DFLY2_CORR_O_PROJ, "weight"),      { n_head * head_dim, n_embd }, 0);
+-
+-    if (hparams.dfly2_conf_enabled) {
+-        conf_proj_w = create_tensor(tn(LLM_TENSOR_DFLY2_CONF_PROJ, "weight"), { n_embd, 1 }, 0);
+-        conf_proj_b = create_tensor(tn(LLM_TENSOR_DFLY2_CONF_PROJ, "bias"),   { 1 }, 0);
+-    }
+-
+-    d2t = create_tensor(tn(LLM_TENSOR_D2T), { n_vocab_dft }, 0);
+-}
+-
+-namespace {
+-
+-static const llama_kv_cache * get_target_kv_cache(const llama_context * ctx_other) {
+-    if (!ctx_other) {
+-        return nullptr;
+-    }
+-    const llama_memory_t mem = llama_get_memory(ctx_other);
+-    if (!mem) {
+-        return nullptr;
+-    }
+-    if (const auto * hyb = dynamic_cast<const llama_memory_hybrid *>(mem)) {
+-        return hyb->get_mem_attn();
+-    }
+-    return dynamic_cast<const llama_kv_cache *>(mem);
+-}
+-
+-static constexpr int64_t dfly2_dense_ctx_max = 2048;
+-
+-static int64_t compute_dfly2_n_ctx_alloc(
+-        const llama_hparams & hparams,
+-        const llama_context * ctx_other,
+-        const llama_kv_cache * kv_tgt,
+-        llama_seq_id seq_id,
+-        llama_pos pos_anchor,
+-        int32_t qsa_sel_row,
+-        int64_t l_blk,
+-        bool flash_attn,
+-        bool is_reserve) {
+-    if (is_reserve) {
+-        // Reserve enough compute buffer for a full QSA selection window (2080 -> 2304)
+-        const int64_t kv_sz = kv_tgt ? (int64_t) kv_tgt->get_size() : 2304;
+-        const int64_t n_tot = std::min<int64_t>(2304, GGML_PAD(std::max<int64_t>(kv_sz + l_blk, 256), 256));
+-        return flash_attn ? std::max<int64_t>(1, n_tot - l_blk) : n_tot;
+-    }
+-
+-    int64_t n_ctx = 0;
+-    if (qsa_sel_row >= 0 && ctx_other) {
+-        for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
+-            int32_t n_sel = 0;
+-            const int32_t * row = ctx_other->get_qsa_sel_row(
+-                    (uint32_t) hparams.dfly2_paired_layers[il], qsa_sel_row, seq_id, pos_anchor - 1, &n_sel);
+-            if (row && n_sel > n_ctx) {
+-                n_ctx = n_sel;
+-            }
+-        }
+-    }
+-
+-    if (n_ctx < dfly2_dense_ctx_max && kv_tgt) {
+-        int64_t n_dense = 0;
+-        const auto & cells = kv_tgt->get_cells(seq_id);
+-        const uint32_t n_cells = cells.used_max_p1();
+-        for (uint32_t c = 0; c < n_cells && n_dense < dfly2_dense_ctx_max; ++c) {
+-            if (!cells.is_empty(c) && cells.seq_has(c, seq_id)) {
+-                const llama_pos p = cells.pos_get(c);
+-                if (p >= 0 && p < pos_anchor) {
+-                    n_dense++;
+-                }
+-            }
+-        }
+-        n_ctx = std::max(n_ctx, n_dense);
+-    }
+-
+-    if (flash_attn) {
+-        const int64_t n_tot = GGML_PAD(std::max<int64_t>(n_ctx, 1) + l_blk, 256);
+-        return n_tot - l_blk;
+-    }
+-    return GGML_PAD(std::max<int64_t>(n_ctx, 1), 256);
+-}
+-
+-class llm_graph_input_dfly2 : public llm_graph_input_i {
+-public:
+-    llm_graph_input_dfly2(
+-            const llama_hparams & hparams,
+-            const llama_context * ctx_other,
+-            const llama_kv_cache * kv_tgt,
+-            int64_t n_draft,
+-            int64_t n_ctx_alloc,
+-            uint32_t seq_stream,
+-            bool use_f16_mask,
+-            bool has_slot1,
+-            bool is_reserve) :
+-        hparams(hparams),
+-        ctx_other(ctx_other),
+-        kv_tgt(kv_tgt),
+-        n_draft(n_draft),
+-        n_ctx_alloc(n_ctx_alloc),
+-        seq_stream(seq_stream),
+-        use_f16_mask(use_f16_mask),
+-        has_slot1(has_slot1),
+-        is_reserve(is_reserve) {}
+-
+-    void set_input(const llama_ubatch * /*ubatch*/) override {
+-        const int64_t l_blk  = 1 + n_draft;
+-        const int64_t n_embd = hparams.n_embd;
+-
+-        // 1. Anchor token embedding [n_embd, 1] F32 looked up on host (eliminates CPU<->GPU split on tok_embd)
+-        emb_buf.assign((size_t) n_embd, 0.0f);
+-        if (!is_reserve && ctx_other) {
+-            const llama_model * model_tgt = llama_get_model(ctx_other);
+-            const llama_token tid = anchor_tok_id >= 0 ? anchor_tok_id : 0;
+-            llama_model_get_tok_embd_rows(model_tgt, &tid, 1, emb_buf.data());
+-        }
+-        ggml_backend_tensor_set(anchor_emb_inp, emb_buf.data(), 0, emb_buf.size() * sizeof(float));
+-
+-        if (slot1_emb_inp) {
+-            emb_buf.assign((size_t) n_embd, 0.0f);
+-            if (!is_reserve && ctx_other && slot1_tok_id != LLAMA_TOKEN_NULL) {
+-                const llama_model * model_tgt = llama_get_model(ctx_other);
+-                llama_model_get_tok_embd_rows(model_tgt, &slot1_tok_id, 1, emb_buf.data());
+-            }
+-            ggml_backend_tensor_set(slot1_emb_inp, emb_buf.data(), 0, emb_buf.size() * sizeof(float));
+-        }
+-
+-        // 2. Block positions [pos_anchor, pos_anchor + 1, ..., pos_anchor + gamma]
+-        pos_data.resize((size_t) l_blk);
+-        for (int64_t i = 0; i < l_blk; ++i) {
+-            pos_data[(size_t) i] = (int32_t) (pos_anchor + i);
+-        }
+-        ggml_backend_tensor_set(pos_blk, pos_data.data(), 0, pos_data.size() * sizeof(int32_t));
+-
+-        // 3. Target pre-output_norm hidden state row index
+-        if (h_prev_row_t) {
+-            int32_t r = h_prev_row >= 0 ? h_prev_row : 0;
+-            ggml_backend_tensor_set(h_prev_row_t, &r, 0, sizeof(int32_t));
+-        }
+-
+-        // 4. Per-layer context cell indices and attention masks
+-        const int64_t n_total = n_ctx_alloc + l_blk;
+-        const bool causal     = hparams.dfly2_causal_attn;
+-        const uint32_t n_lay  = hparams.n_layer();
+-        const uint32_t ci     = std::min<uint32_t>(hparams.dfly2_context_corr_layer, n_lay - 1);
+-
+-        // Pre-collect dense cells once if any layer needs dense fallback
+-        std::vector<int32_t> dense_cells;
+-        bool dense_built = false;
+-        auto ensure_dense = [&]() {
+-            if (dense_built) {
+-                return;
+-            }
+-            dense_built = true;
+-            if (is_reserve || !kv_tgt) {
+-                return;
+-            }
+-            const auto & cells = kv_tgt->get_cells(seq_id);
+-            const uint32_t n_cells = cells.size();
+-            std::vector<std::pair<llama_pos, int32_t>> pairs;
+-            pairs.reserve(std::min<size_t>(n_cells, (size_t) n_ctx_alloc));
+-            for (uint32_t c = 0; c < n_cells; ++c) {
+-                if (!cells.is_empty(c) && cells.seq_has(c, seq_id)) {
+-                    const llama_pos p = cells.pos_get(c);
+-                    if (p >= 0 && p < pos_anchor) {
+-                        pairs.emplace_back(p, (int32_t) c);
+-                    }
+-                }
+-            }
+-            const size_t n_keep = std::min<int64_t>(pairs.size(), std::min(n_ctx_alloc, dfly2_dense_ctx_max));
+-            const auto recent_end = pairs.begin() + n_keep;
+-            std::partial_sort(pairs.begin(), recent_end, pairs.end(), std::greater<>());
+-            dense_cells.reserve(n_keep);
+-            for (auto it = std::make_reverse_iterator(recent_end); it != pairs.rend(); ++it) {
+-                dense_cells.push_back(it->second);
+-            }
+-        };
+-
+-        cells_buf.resize((size_t) n_ctx_alloc);
+-        ctx_m_f32.resize((size_t) n_ctx_alloc);
+-        blk_m_f32.resize((size_t) n_total * (size_t) l_blk);
+-        if (use_f16_mask) {
+-            blk_m_f16.resize((size_t) n_total * (size_t) l_blk);
+-            corr_m_f16.resize((size_t) n_ctx_alloc);
+-        }
+-
+-        const auto * cells = !is_reserve && kv_tgt ? &kv_tgt->get_cells(seq_id) : nullptr;
+-        auto valid_cell = [&](int32_t c) {
+-            return cells && c >= 0 && (uint32_t) c < cells->size() && !cells->is_empty(c) &&
+-                cells->seq_has(c, seq_id) && cells->pos_get(c) >= 0 && cells->pos_get(c) < pos_anchor;
+-        };
+-
+-        for (uint32_t il = 0; il < n_lay; ++il) {
+-            std::fill(cells_buf.begin(), cells_buf.end(), 0);
+-            std::fill(ctx_m_f32.begin(), ctx_m_f32.end(), -INFINITY);
+-
+-            if (!is_reserve) {
+-                int32_t n_sel = 0;
+-                const int32_t * sel_row = (qsa_sel_row >= 0 && ctx_other)
+-                    ? ctx_other->get_qsa_sel_row((uint32_t) hparams.dfly2_paired_layers[il], qsa_sel_row, seq_id, pos_anchor - 1, &n_sel)
+-                    : nullptr;
+-
+-                if (sel_row && n_sel > 0 &&
+-                    std::all_of(sel_row, sel_row + n_sel, [&](int32_t c) { return c == -1 || valid_cell(c); }) &&
+-                    std::any_of(sel_row, sel_row + n_sel, [](int32_t c) { return c >= 0; })) {
+-                    const int64_t lim = std::min<int64_t>(n_sel, n_ctx_alloc);
+-                    for (int64_t j = 0; j < lim; ++j) {
+-                        const int32_t c = sel_row[j];
+-                        if (c >= 0) {
+-                            cells_buf[(size_t) j] = c;
+-                            ctx_m_f32[(size_t) j] = 0.0f;
+-                        }
+-                    }
+-                } else {
+-                    ensure_dense();
+-                    const int64_t lim = std::min<int64_t>((int64_t) dense_cells.size(), n_ctx_alloc);
+-                    for (int64_t j = 0; j < lim; ++j) {
+-                        cells_buf[(size_t) j] = dense_cells[(size_t) j];
+-                        ctx_m_f32[(size_t) j] = 0.0f;
+-                    }
+-                }
+-            }
+-
+-            ggml_backend_tensor_set(ctx_cells[il], cells_buf.data(), 0, cells_buf.size() * sizeof(int32_t));
+-
+-            if (use_f16_mask) {
+-                const ggml_fp16_t f16_zero = (ggml_fp16_t) 0x0000u;
+-                const ggml_fp16_t f16_ninf = (ggml_fp16_t) 0xFC00u;
+-                for (int64_t j = 0; j < n_ctx_alloc; ++j) {
+-                    corr_m_f16[(size_t) j] = (ctx_m_f32[(size_t) j] == 0.0f) ? f16_zero : f16_ninf;
+-                }
+-                for (int64_t r = 0; r < l_blk; ++r) {
+-                    ggml_fp16_t * row_ptr = blk_m_f16.data() + (size_t) r * (size_t) n_total;
+-                    std::memcpy(row_ptr, corr_m_f16.data(), (size_t) n_ctx_alloc * sizeof(ggml_fp16_t));
+-                    for (int64_t c = 0; c < l_blk; ++c) {
+-                        row_ptr[n_ctx_alloc + c] = (!causal || c <= r) ? f16_zero : f16_ninf;
+-                    }
+-                }
+-                ggml_backend_tensor_set(blk_masks[il], blk_m_f16.data(), 0, blk_m_f16.size() * sizeof(ggml_fp16_t));
+-                if (il == ci && corr_ctx_mask) {
+-                    ggml_backend_tensor_set(corr_ctx_mask, corr_m_f16.data(), 0, corr_m_f16.size() * sizeof(ggml_fp16_t));
+-                }
+-            } else {
+-                for (int64_t r = 0; r < l_blk; ++r) {
+-                    float * row_ptr = blk_m_f32.data() + (size_t) r * (size_t) n_total;
+-                    std::memcpy(row_ptr, ctx_m_f32.data(), (size_t) n_ctx_alloc * sizeof(float));
+-                    for (int64_t c = 0; c < l_blk; ++c) {
+-                        row_ptr[n_ctx_alloc + c] = (!causal || c <= r) ? 0.0f : -INFINITY;
+-                    }
+-                }
+-                ggml_backend_tensor_set(blk_masks[il], blk_m_f32.data(), 0, blk_m_f32.size() * sizeof(float));
+-                if (il == ci && corr_ctx_mask) {
+-                    ggml_backend_tensor_set(corr_ctx_mask, ctx_m_f32.data(), 0, ctx_m_f32.size() * sizeof(float));
+-                }
+-            }
+-        }
+-    }
+-
+-    bool can_reuse(const llm_graph_params & params) override {
+-        if (is_reserve) {
+-            return false;
+-        }
+-        const llama_kv_cache * cur_kv = get_target_kv_cache(params.cparams.ctx_other);
+-        if (cur_kv != kv_tgt) {
+-            return false;
+-        }
+-        const uint32_t cur_stream = cur_kv ? cur_kv->get_stream(params.dfly2_seq_id) : 0;
+-        if (cur_stream != seq_stream) {
+-            return false;
+-        }
+-        const int64_t cur_n_draft = (hparams.dfly2_causal_attn && params.ubatch.n_tokens > 0 && params.ubatch.n_tokens <= hparams.dfly2_gamma)
+-            ? (int64_t) params.ubatch.n_tokens
+-            : (int64_t) hparams.dfly2_gamma;
+-        if (cur_n_draft != n_draft) {
+-            return false;
+-        }
+-        const int64_t cur_n_ctx = compute_dfly2_n_ctx_alloc(
+-                hparams, params.cparams.ctx_other, cur_kv,
+-                params.dfly2_seq_id, params.dfly2_pos_anchor, params.dfly2_qsa_sel_row,
+-                1 + cur_n_draft, params.cparams.flash_attn, false);
+-        if (cur_n_ctx != n_ctx_alloc) {
+-            return false;
+-        }
+-        const bool cur_has_slot1 = (params.dfly2_slot1_tok != LLAMA_TOKEN_NULL) && cur_n_draft >= 2;
+-        if (cur_has_slot1 != has_slot1) {
+-            return false;
+-        }
+-        // Update mutable step scalars for the upcoming set_input() call
+-        seq_id        = params.dfly2_seq_id;
+-        pos_anchor    = params.dfly2_pos_anchor;
+-        anchor_tok_id = params.dfly2_anchor_tok;
+-        slot1_tok_id  = params.dfly2_slot1_tok;
+-        h_prev_row    = params.dfly2_h_prev_row;
+-        qsa_sel_row   = params.dfly2_qsa_sel_row;
+-        return true;
+-    }
+-
+-    const llama_hparams & hparams;
+-    const llama_context * ctx_other;
+-    const llama_kv_cache * kv_tgt;
+-    int64_t  n_draft;
+-    int64_t  n_ctx_alloc;
+-    uint32_t seq_stream;
+-    bool     use_f16_mask;
+-    bool     has_slot1;
+-    bool     is_reserve;
+-
+-    llama_seq_id seq_id        = 0;
+-    llama_pos    pos_anchor    = 0;
+-    llama_token  anchor_tok_id = 0;
+-    llama_token  slot1_tok_id  = LLAMA_TOKEN_NULL;
+-    int32_t      h_prev_row    = 0;
+-    int32_t      qsa_sel_row   = -1;
+-
+-    ggml_tensor * anchor_emb_inp = nullptr; // F32 [n_embd, 1]
+-    ggml_tensor * slot1_emb_inp  = nullptr; // F32 [n_embd, 1] (DMTP mode)
+-    ggml_tensor * pos_blk        = nullptr; // I32 [l_blk]
+-    ggml_tensor * h_prev_row_t  = nullptr; // I32 [1]
+-    std::vector<ggml_tensor *> ctx_cells;  // n_layer x I32 [n_ctx_alloc]
+-    std::vector<ggml_tensor *> blk_masks;  // n_layer x F16/F32 [n_ctx_alloc + l_blk, l_blk]
+-    ggml_tensor * corr_ctx_mask = nullptr; // F16/F32 [n_ctx_alloc, 1]
+-
+-    // Reusable host scratch buffers (zero heap allocations per draft round)
+-    std::vector<float>       emb_buf;
+-    std::vector<int32_t>     pos_data;
+-    std::vector<int32_t>     cells_buf;
+-    std::vector<float>       ctx_m_f32;
+-    std::vector<float>       blk_m_f32;
+-    std::vector<ggml_fp16_t> blk_m_f16;
+-    std::vector<ggml_fp16_t> corr_m_f16;
+-};
+-
+-} // namespace
+-
+-void llama_model_dfly2::validate_target(const llama_context * ctx_other) const {
+-    const auto * target = ctx_other ? llama_get_model(ctx_other) : nullptr;
+-    if (!target || target->arch != LLM_ARCH_QWEN35) {
+-        throw std::runtime_error("DFly2 requires a Qwen3.5/Qwen3.8 dense target with final hidden state export");
+-    }
+-
+-    const auto check_metadata = [&](const char * key, const std::string & expected) {
+-        const auto it = gguf_kv.find(key);
+-        if (it != gguf_kv.end() && it->second != expected) {
+-            throw std::runtime_error(std::string("DFly2 target metadata mismatch: ") + key);
+-        }
+-    };
+-    check_metadata("dfly2.target.architecture", llm_arch_name(target->arch));
+-    check_metadata("dfly2.target.embedding_length", std::to_string(target->hparams.n_embd));
+-    check_metadata("dfly2.target.vocab_size", std::to_string(target->vocab.n_tokens()));
+-
+-    if (hparams.n_embd != target->hparams.n_embd || !target->tok_embd || !target->output || !target->output_norm) {
+-        throw std::runtime_error("DFly2 target embedding width or output tensors are incompatible");
+-    }
+-    if (!d2t || d2t->type != GGML_TYPE_I32) {
+-        throw std::runtime_error("DFly2 d2t must be an I32 token mapping");
+-    }
+-
+-    const auto * kv = get_target_kv_cache(ctx_other);
+-    if (!kv) {
+-        throw std::runtime_error("DFly2 requires a target attention KV cache");
+-    }
+-
+-    const auto kv_layers = kv->get_layer_ids();
+-    const auto head_dim = hparams.n_embd_head_k();
+-    const auto width = hparams.n_head_kv() * head_dim;
+-    for (uint32_t i = 0; i < hparams.n_layer(); ++i) {
+-        const uint32_t il = hparams.dfly2_paired_layers[i];
+-        if (il >= target->hparams.n_layer() || std::find(kv_layers.begin(), kv_layers.end(), il) == kv_layers.end()) {
+-            throw std::runtime_error("DFly2 paired layer " + std::to_string(il) + " is not a target trunk attention layer");
+-        }
+-        const auto * k = kv->get_k_storage(il);
+-        const auto * v = kv->get_v_storage(il);
+-        if (!k || !v || k->ne[0] != width || v->ne[0] < width ||
+-                target->hparams.n_embd_head_k(il) != head_dim || target->hparams.n_embd_head_v(il) != head_dim ||
+-                target->hparams.n_embd_v_gqa(il) != width) {
+-            throw std::runtime_error("DFly2 paired layer " + std::to_string(il) + " has incompatible target KV dimensions");
+-        }
+-    }
+-}
+-
+-struct llama_model_dfly2::graph : public llm_graph_context {
+-    ggml_tensor * mul_mat_f32(ggml_tensor * w, ggml_tensor * x) const {
+-        ggml_tensor * cur = ggml_mul_mat(ctx0, w, x);
+-        ggml_prec_set_acc(cur, GGML_PREC_F32);
+-        return cur;
+-    }
+-
+-    ggml_tensor * build_rope_dfly2(ggml_tensor * x, ggml_tensor * pos) const {
+-        // Partial NEOX RoPE over first rope_dim=64 dimensions (identical to Qwen3.8 text M-RoPE)
+-        return ggml_rope_ext(ctx0, x, pos, nullptr,
+-                n_rot, GGML_ROPE_TYPE_NEOX, n_ctx_orig, freq_base, freq_scale,
+-                ext_factor, attn_factor, beta_fast, beta_slow);
+-    }
+-
+-    // GQA attention with F32 accumulation (Flash Attention if enabled, else pure F32 SDPA).
+-    // q: [D, n_q, n_head], k: [D, n_kv, n_head_kv], v: [D, n_kv, n_head_kv], mask: [n_kv, n_q] (or nullptr)
+-    // returns: [D, n_head, n_q] in F32
+-    ggml_tensor * build_gqa_attn(
+-            ggml_tensor * q,
+-            ggml_tensor * k,
+-            ggml_tensor * v,
+-            ggml_tensor * mask,
+-            float         scale,
+-            int           il) const {
+-        if (cparams.flash_attn) {
+-            ggml_tensor * kf = (k->type == GGML_TYPE_F32) ? ggml_cast(ctx0, k, GGML_TYPE_F16) : k;
+-            ggml_tensor * vf = (v->type == GGML_TYPE_F32) ? ggml_cast(ctx0, v, GGML_TYPE_F16) : v;
+-            ggml_tensor * cur = ggml_flash_attn_ext(ctx0, q, kf, vf, mask, scale, 0.0f, 0.0f);
+-            res->add_fused_node({LLM_FUSED_OP_FLASH_ATTN, cur, il});
+-            ggml_prec_set_acc(cur, GGML_PREC_F32);
+-            return cur;
+-        }
+-
+-        // Pure F32 GQA SDPA (no F16 cast, exact F32 accumulation)
+-        ggml_tensor * kq = ggml_mul_mat(ctx0, k, q); // [n_kv, n_q, n_head]
+-        ggml_prec_set_acc(kq, GGML_PREC_F32);
+-        kq = ggml_soft_max_ext(ctx0, kq, mask, scale, 0.0f);
+-
+-        ggml_tensor * v_t = ggml_cont(ctx0, ggml_transpose(ctx0, v)); // [n_kv, D, n_head_kv]
+-        ggml_tensor * kqv = ggml_mul_mat(ctx0, v_t, kq);              // [D, n_q, n_head]
+-        ggml_prec_set_acc(kqv, GGML_PREC_F32);
+-        return ggml_permute(ctx0, kqv, 0, 2, 1, 3);                   // [D, n_head, n_q]
+-    }
+-
+-    graph(const llm_graph_params & params) : llm_graph_context(params) {
+-        GGML_ASSERT(cparams.ctx_other != nullptr && "DFly2 requires target ctx_other");
+-
+-        const llama_model * model_tgt = llama_get_model(cparams.ctx_other);
+-        const llama_kv_cache * kv_tgt = get_target_kv_cache(cparams.ctx_other);
+-        GGML_ASSERT(model_tgt->tok_embd != nullptr);
+-        GGML_ASSERT(model_tgt->output_norm != nullptr);
+-        GGML_ASSERT(kv_tgt != nullptr && "DFly2 requires target attention KV cache");
+-
+-        const int64_t gamma       = hparams.dfly2_gamma;
+-        const int64_t n_draft     = (hparams.dfly2_causal_attn && ubatch.n_tokens > 0 && ubatch.n_tokens <= (uint32_t) gamma)
+-            ? (int64_t) ubatch.n_tokens
+-            : gamma;
+-        const int64_t l_blk       = 1 + n_draft;
+-        const int64_t head_dim    = hparams.n_embd_head_k(0);
+-        const int64_t n_embd_gqa  = head_dim * n_head_kv;
+-        const float   kq_scale    = 1.0f / sqrtf((float) head_dim);
+-        const uint32_t ci         = std::min<uint32_t>(hparams.dfly2_context_corr_layer, (uint32_t) n_layer - 1);
+-        const bool    is_reserve  = (params.layer_inp_src == nullptr);
+-        const bool    use_f16_msk = cparams.flash_attn;
+-        const ggml_type mask_type = use_f16_msk ? GGML_TYPE_F16 : GGML_TYPE_F32;
+-
+-        const uint32_t seq_stream = is_reserve ? 0 : kv_tgt->get_stream(params.dfly2_seq_id);
+-        const int64_t n_ctx_alloc = compute_dfly2_n_ctx_alloc(
+-                hparams, cparams.ctx_other, kv_tgt,
+-                params.dfly2_seq_id, params.dfly2_pos_anchor, params.dfly2_qsa_sel_row,
+-                l_blk, cparams.flash_attn, is_reserve);
+-        const int64_t n_total     = n_ctx_alloc + l_blk;
+-
+-        // Register custom DFly2 graph inputs
+-        const bool has_slot1 = !is_reserve && (params.dfly2_slot1_tok != LLAMA_TOKEN_NULL) && n_draft >= 2;
+-
+-        auto inp = std::make_unique<llm_graph_input_dfly2>(
+-                hparams, cparams.ctx_other, kv_tgt, n_draft, n_ctx_alloc, seq_stream, use_f16_msk, has_slot1, is_reserve);
+-        inp->seq_id        = params.dfly2_seq_id;
+-        inp->pos_anchor    = params.dfly2_pos_anchor;
+-        inp->anchor_tok_id = params.dfly2_anchor_tok;
+-        inp->slot1_tok_id  = params.dfly2_slot1_tok;
+-        inp->h_prev_row    = params.dfly2_h_prev_row;
+-        inp->qsa_sel_row   = params.dfly2_qsa_sel_row;
+-
+-        inp->anchor_emb_inp = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd, 1);
+-        ggml_set_input(inp->anchor_emb_inp);
+-
+-        if (has_slot1) {
+-            inp->slot1_emb_inp = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd, 1);
+-            ggml_set_input(inp->slot1_emb_inp);
+-        }
+-
+-        inp->pos_blk = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, l_blk);
+-        ggml_set_input(inp->pos_blk);
+-
+-        if (params.layer_inp_src != nullptr) {
+-            inp->h_prev_row_t = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, 1);
+-            ggml_set_input(inp->h_prev_row_t);
+-        }
+-
+-        inp->ctx_cells.resize(n_layer);
+-        inp->blk_masks.resize(n_layer);
+-        for (int il = 0; il < n_layer; ++il) {
+-            inp->ctx_cells[il] = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_ctx_alloc);
+-            ggml_set_input(inp->ctx_cells[il]);
+-
+-            inp->blk_masks[il] = ggml_new_tensor_2d(ctx0, mask_type, n_total, l_blk);
+-            ggml_set_input(inp->blk_masks[il]);
+-        }
+-
+-        inp->corr_ctx_mask = ggml_new_tensor_2d(ctx0, mask_type, n_ctx_alloc, 1);
+-        ggml_set_input(inp->corr_ctx_mask);
+-
+-        auto * inp_ptr = inp.get();
+-        res->add_input(std::move(inp));
+-
+-        const auto & m = static_cast<const llama_model_dfly2 &>(model);
+-
+-        // 1. Anchor embedding + broadcast last-hidden injection
+-        ggml_tensor * anchor_emb = inp_ptr->anchor_emb_inp; // F32 [n_embd, 1]
+-        ggml_tensor * h_prev     = (params.layer_inp_src != nullptr)
+-            ? ggml_get_rows(ctx0, params.layer_inp_src, inp_ptr->h_prev_row_t)
+-            : anchor_emb; // F32 [n_embd, 1]
+-
+-        ggml_tensor * norm_e = build_norm(anchor_emb, m.inj_norm_emb, nullptr, LLM_NORM_RMS, -1);
+-        ggml_tensor * norm_h = build_norm(h_prev,     m.inj_norm_hid, nullptr, LLM_NORM_RMS, -1);
+-        ggml_tensor * inj_in = ggml_concat(ctx0, norm_e, norm_h, 0);              // [2*n_embd, 1]
+-        ggml_tensor * fused  = mul_mat_f32(m.inj_proj, inj_in);                   // [n_embd, 1]
+-
+-        ggml_tensor * anchor = ggml_add(ctx0, anchor_emb, ggml_mul(ctx0, fused, m.inj_gate));
+-        ggml_tensor * masks  = (n_draft == gamma)
+-            ? m.mask_emb
+-            : ggml_cont(ctx0, ggml_view_2d(ctx0, m.mask_emb, n_embd, n_draft, m.mask_emb->nb[1], 0)); // [n_embd, n_draft]
+-        if (m.inj_mask_gate) {
+-            ggml_tensor * mask_delta = ggml_mul(ctx0, fused, m.inj_mask_gate); // [n_embd, 1]
+-            masks = ggml_add(ctx0, masks, mask_delta);
+-        }
+-
+-        ggml_tensor * h = ggml_concat(ctx0, anchor, masks, 1); // F32 [n_embd, l_blk]
+-        cb(h, "dfly2_inp", -1);
+-
+-        // Keep gathered context K/V (already F16 when flash_attn is on, in rotated KV basis) for the correction layer
+-        ggml_tensor * corr_ctx_k    = nullptr; // [head_dim, n_ctx_alloc, n_head_kv]
+-        ggml_tensor * corr_ctx_v    = nullptr; // [head_dim, n_ctx_alloc, n_head_kv]
+-        ggml_tensor * corr_k_rot    = nullptr;
+-        ggml_tensor * corr_v_rot    = nullptr;
+-
+-        const uint32_t kv_size = kv_tgt->get_size();
+-        const bool v_trans     = kv_tgt->is_v_trans();
+-        const auto k_rots      = kv_tgt->get_k_rot();
+-        const auto v_rots      = kv_tgt->get_v_rot();
+-
+-        // 2. Backbone: 5 DFly2Layer blocks sharing target's paired-layer KV cache
+-        for (int il = 0; il < n_layer; ++il) {
+-            const auto & layer = model.layers[il];
+-            const int32_t il_tgt = hparams.dfly2_paired_layers[il];
+-            ggml_tensor * k_rot = ((size_t) il_tgt < k_rots.size()) ? k_rots[il_tgt] : nullptr;
+-            ggml_tensor * v_rot = ((size_t) il_tgt < v_rots.size()) ? v_rots[il_tgt] : nullptr;
+-
+-            ggml_tensor * residual = h;
+-            ggml_tensor * hn = build_norm(h, layer.attn_norm, nullptr, LLM_NORM_RMS, il);
+-
+-            ggml_tensor * q_cur = nullptr;
+-            ggml_tensor * gate  = nullptr;
+-            ggml_tensor * k_raw = nullptr;
+-            ggml_tensor * v_raw = nullptr;
+-
+-            ggml_tensor * w_qkv = (params.dfly2_qkv && (size_t) il < params.dfly2_qkv->size())
+-                ? (*params.dfly2_qkv)[il] : nullptr;
+-            const bool qkv_has_v = w_qkv && params.dfly2_qkv_has_v && (*params.dfly2_qkv_has_v)[il];
+-
+-            if (w_qkv) {
+-                ggml_tensor * qkv_all = mul_mat_f32(w_qkv, hn);
+-                const size_t es = ggml_element_size(qkv_all);
+-                const int64_t q_dim = head_dim * n_head;
+-                const int64_t nq = layer.wq->ne[1];
+-                const int64_t nk = layer.wk->ne[1];
+-                if (hparams.dfly2_output_gate && nq == 2 * q_dim) {
+-                    q_cur = ggml_view_3d(ctx0, qkv_all, head_dim, n_head, l_blk,
+-                            es * head_dim, qkv_all->nb[1], 0);
+-                    gate  = ggml_view_2d(ctx0, qkv_all, q_dim, l_blk,
+-                            qkv_all->nb[1], es * q_dim);
+-                } else {
+-                    q_cur = ggml_view_3d(ctx0, qkv_all, head_dim, n_head, l_blk,
+-                            es * head_dim, qkv_all->nb[1], 0);
+-                }
+-                k_raw = ggml_view_3d(ctx0, qkv_all, head_dim, n_head_kv, l_blk,
+-                        es * head_dim, qkv_all->nb[1], es * nq);
+-                if (qkv_has_v) {
+-                    v_raw = ggml_view_3d(ctx0, qkv_all, head_dim, n_head_kv, l_blk,
+-                            es * head_dim, qkv_all->nb[1], es * (nq + nk));
+-                } else {
+-                    v_raw = ggml_reshape_3d(ctx0, mul_mat_f32(layer.wv, hn), head_dim, n_head_kv, l_blk);
+-                }
+-            } else {
+-                ggml_tensor * q_raw = mul_mat_f32(layer.wq, hn);
+-                if (hparams.dfly2_output_gate) {
+-                    q_cur = ggml_view_3d(ctx0, q_raw, head_dim, n_head, l_blk,
+-                            ggml_element_size(q_raw) * head_dim * 2,
+-                            ggml_element_size(q_raw) * head_dim * 2 * n_head, 0);
+-                    q_cur = ggml_cont(ctx0, q_cur);
+-
+-                    gate = ggml_view_3d(ctx0, q_raw, head_dim, n_head, l_blk,
+-                            ggml_element_size(q_raw) * head_dim * 2,
+-                            ggml_element_size(q_raw) * head_dim * 2 * n_head,
+-                            ggml_element_size(q_raw) * head_dim);
+-                    gate = ggml_cont_2d(ctx0, gate, head_dim * n_head, l_blk);
+-                } else {
+-                    q_cur = ggml_reshape_3d(ctx0, q_raw, head_dim, n_head, l_blk);
+-                }
+-                k_raw = ggml_reshape_3d(ctx0, mul_mat_f32(layer.wk, hn), head_dim, n_head_kv, l_blk);
+-                v_raw = ggml_reshape_3d(ctx0, mul_mat_f32(layer.wv, hn), head_dim, n_head_kv, l_blk);
+-            }
+-
+-            q_cur = build_norm(q_cur, layer.attn_q_norm, nullptr, LLM_NORM_RMS, il);
+-            q_cur = build_rope_dfly2(q_cur, inp_ptr->pos_blk);
+-            if (k_rot) {
+-                q_cur = llama_mul_mat_hadamard(ctx0, q_cur, k_rot);
+-            }
+-            q_cur = ggml_permute(ctx0, q_cur, 0, 2, 1, 3); // [head_dim, l_blk, n_head]
+-
+-            ggml_tensor * k_blk = build_norm(k_raw, layer.attn_k_norm, nullptr, LLM_NORM_RMS, il);
+-            k_blk = build_rope_dfly2(k_blk, inp_ptr->pos_blk);
+-            if (k_rot) {
+-                k_blk = llama_mul_mat_hadamard(ctx0, k_blk, k_rot);
+-            }
+-            ggml_tensor * k_blk_2d = ggml_reshape_2d(ctx0, k_blk, n_embd_gqa, l_blk);
+-
+-            ggml_tensor * v_blk = v_raw;
+-            if (!ggml_is_contiguous(v_blk)) {
+-                v_blk = ggml_cont(ctx0, v_blk);
+-            }
+-            if (v_rot) {
+-                v_blk = llama_mul_mat_hadamard(ctx0, v_blk, v_rot);
+-            }
+-            ggml_tensor * v_blk_2d = ggml_reshape_2d(ctx0, v_blk, n_embd_gqa, l_blk);
+-
+-            // Gather target paired-layer K/V rows (kept in rotated basis — zero 2048-row Hadamard un-rotation!)
+-            ggml_tensor * k_store = kv_tgt->get_k_storage(il_tgt);
+-            ggml_tensor * v_store = kv_tgt->get_v_storage(il_tgt);
+-            GGML_ASSERT(k_store != nullptr && v_store != nullptr);
+-
+-            ggml_tensor * k_stream = ggml_view_2d(ctx0, k_store, n_embd_gqa, kv_size,
+-                    k_store->nb[1], seq_stream * k_store->nb[2]);
+-            ggml_tensor * k_tgt_2d = ggml_get_rows(ctx0, k_stream, inp_ptr->ctx_cells[il]); // F32 [n_embd_gqa, n_ctx_alloc]
+-
+-            ggml_tensor * v_stream = nullptr;
+-            if (!v_trans) {
+-                v_stream = ggml_view_2d(ctx0, v_store, n_embd_gqa, kv_size,
+-                        v_store->nb[1], seq_stream * v_store->nb[2]);
+-            } else {
+-                v_stream = ggml_view_2d(ctx0, v_store, kv_size, n_embd_gqa,
+-                        ggml_row_size(v_store->type, kv_size), seq_stream * v_store->nb[2]);
+-                v_stream = ggml_cont(ctx0, ggml_transpose(ctx0, v_stream));
+-            }
+-            ggml_tensor * v_tgt_2d = ggml_get_rows(ctx0, v_stream, inp_ptr->ctx_cells[il]); // F32 [n_embd_gqa, n_ctx_alloc]
+-
+-            // Cast to F16 while 2D-contiguous and concat along outer dim 1 before zero-copy permute
+-            ggml_tensor * k_tgt_c = cparams.flash_attn ? ggml_cast(ctx0, k_tgt_2d, GGML_TYPE_F16) : k_tgt_2d;
+-            ggml_tensor * v_tgt_c = cparams.flash_attn ? ggml_cast(ctx0, v_tgt_2d, GGML_TYPE_F16) : v_tgt_2d;
+-            ggml_tensor * k_blk_c = cparams.flash_attn ? ggml_cast(ctx0, k_blk_2d, GGML_TYPE_F16) : k_blk_2d;
+-            ggml_tensor * v_blk_c = cparams.flash_attn ? ggml_cast(ctx0, v_blk_2d, GGML_TYPE_F16) : v_blk_2d;
+-
+-            if ((uint32_t) il == ci) {
+-                corr_ctx_k = ggml_permute(ctx0, ggml_reshape_3d(ctx0, k_tgt_c, head_dim, n_head_kv, n_ctx_alloc), 0, 2, 1, 3);
+-                corr_ctx_v = ggml_permute(ctx0, ggml_reshape_3d(ctx0, v_tgt_c, head_dim, n_head_kv, n_ctx_alloc), 0, 2, 1, 3);
+-                corr_k_rot = k_rot;
+-                corr_v_rot = v_rot;
+-            }
+-
+-            ggml_tensor * k_all_2d = ggml_concat(ctx0, k_tgt_c, k_blk_c, 1); // [n_embd_gqa, n_total]
+-            ggml_tensor * v_all_2d = ggml_concat(ctx0, v_tgt_c, v_blk_c, 1);
+-            ggml_tensor * k_all    = ggml_permute(ctx0, ggml_reshape_3d(ctx0, k_all_2d, head_dim, n_head_kv, n_total), 0, 2, 1, 3);
+-            ggml_tensor * v_all    = ggml_permute(ctx0, ggml_reshape_3d(ctx0, v_all_2d, head_dim, n_head_kv, n_total), 0, 2, 1, 3);
+-
+-            ggml_tensor * attn_out = build_gqa_attn(q_cur, k_all, v_all, inp_ptr->blk_masks[il], kq_scale, il); // [head_dim, n_head, l_blk]
+-            if (v_rot) {
+-                attn_out = llama_mul_mat_hadamard(ctx0, attn_out, v_rot);
+-            }
+-            if (!ggml_is_contiguous(attn_out)) {
+-                attn_out = ggml_cont(ctx0, attn_out);
+-            }
+-            attn_out = ggml_reshape_2d(ctx0, attn_out, head_dim * n_head, l_blk);
+-            if (gate) {
+-                attn_out = ggml_mul(ctx0, attn_out, ggml_sigmoid(ctx0, gate));
+-            }
+-
+-            h = ggml_add(ctx0, residual, mul_mat_f32(layer.wo, attn_out));
+-
+-            // SwiGLU FFN (fused gate+up matmul + ggml_swiglu_split)
+-            ggml_tensor * fn = build_norm(h, layer.ffn_norm, nullptr, LLM_NORM_RMS, il);
+-            ggml_tensor * w_gu = (params.dfly2_ffn_gu && (size_t) il < params.dfly2_ffn_gu->size())
+-                ? (*params.dfly2_ffn_gu)[il] : nullptr;
+-            ggml_tensor * f_act = nullptr;
+-            if (w_gu) {
+-                ggml_tensor * gu = mul_mat_f32(w_gu, fn);
+-                const int64_t n_ff = layer.ffn_gate->ne[1];
+-                const size_t es = ggml_element_size(gu);
+-                ggml_tensor * fg = ggml_view_2d(ctx0, gu, n_ff, l_blk, gu->nb[1], 0);
+-                ggml_tensor * fu = ggml_view_2d(ctx0, gu, n_ff, l_blk, gu->nb[1], es * n_ff);
+-                f_act = ggml_swiglu_split(ctx0, fg, fu);
+-            } else {
+-                ggml_tensor * fg = mul_mat_f32(layer.ffn_gate, fn);
+-                ggml_tensor * fu = mul_mat_f32(layer.ffn_up, fn);
+-                f_act = ggml_swiglu_split(ctx0, fg, fu);
+-            }
+-            ggml_tensor * fd = mul_mat_f32(layer.ffn_down, f_act);
+-            h = ggml_add(ctx0, h, fd);
+-            cb(h, "dfly2_l_out", il);
+-        }
+-
+-        // 3. IntraBlockCorrection: precompute block K/V once from backbone hidden states
+-        ggml_tensor * k_pre_raw = nullptr;
+-        ggml_tensor * v_pre_raw = nullptr;
+-        if (params.dfly2_corr_kv_blk) {
+-            ggml_tensor * kv_pre = mul_mat_f32(params.dfly2_corr_kv_blk, h);
+-            const size_t es = ggml_element_size(kv_pre);
+-            k_pre_raw = ggml_view_3d(ctx0, kv_pre, head_dim, n_head_kv, l_blk, es * head_dim, kv_pre->nb[1], 0);
+-            v_pre_raw = ggml_view_3d(ctx0, kv_pre, head_dim, n_head_kv, l_blk, es * head_dim, kv_pre->nb[1], es * n_embd_gqa);
+-        } else {
+-            k_pre_raw = ggml_reshape_3d(ctx0, mul_mat_f32(m.corr_k_blk_proj, h), head_dim, n_head_kv, l_blk);
+-            v_pre_raw = ggml_reshape_3d(ctx0, mul_mat_f32(m.corr_v_blk_proj, h), head_dim, n_head_kv, l_blk);
+-        }
+-        ggml_tensor * k_pre = build_norm(k_pre_raw, m.corr_k_blk_norm, nullptr, LLM_NORM_RMS, -1);
+-        k_pre = build_rope_dfly2(k_pre, inp_ptr->pos_blk);
+-        k_pre = ggml_cont(ctx0, ggml_permute(ctx0, k_pre, 0, 2, 1, 3)); // [head_dim, l_blk, n_head_kv]
+-
+-        // Single cont+permute directly into [l_blk, head_dim, n_head_kv] (eliminates redundant intermediate v_pre copy)
+-        ggml_tensor * v_pre_t = ggml_cont(ctx0, ggml_permute(ctx0, v_pre_raw, 1, 2, 0, 3));
+-
+-        // Hoist corr_norm_h across all draft slots [1..n_draft] and anchor corr_norm_e out of the loop.
+-        ggml_tensor * h_draft_view  = ggml_view_2d(ctx0, h, n_embd, n_draft, h->nb[1], h->nb[1]);
+-        ggml_tensor * h_norm_all    = build_norm(h_draft_view, m.corr_norm_h, nullptr, LLM_NORM_RMS, -1); // [n_embd, n_draft]
+-        ggml_tensor * anchor_norm_e = build_norm(anchor_emb,   m.corr_norm_e, nullptr, LLM_NORM_RMS, -1); // [n_embd, 1]
+-        ggml_tensor * slot1_norm_e  = has_slot1
+-            ? build_norm(inp_ptr->slot1_emb_inp, m.corr_norm_e, nullptr, LLM_NORM_RMS, -1)
+-            : nullptr;
+-
+-        ggml_tensor * lm_head_w = params.dfly2_lm_head  ? params.dfly2_lm_head  : model_tgt->output;
+-        ggml_tensor * emb_w     = params.dfly2_tok_embd ? params.dfly2_tok_embd : model_tgt->tok_embd;
+-        const bool    emb_is_dft = (params.dfly2_tok_embd != nullptr);
+-        ggml_tensor * d2t_i32   = ggml_reshape_2d(ctx0, m.d2t, 1, m.d2t->ne[0]); // I32 [1, n_vocab_dft]
+-
+-        ggml_tensor * prev_idx     = nullptr; // I32 [1] (draft idx if emb_is_dft else target tok id)
+-        ggml_tensor * draft_h_all  = nullptr; // F32 [n_embd, n_draft]
+-        ggml_tensor * tok_ids_all  = nullptr; // F32 [1, n_draft]
+-        ggml_tensor * logits_all   = nullptr; // F32 [n_vocab_dft, n_draft] (batched softmax after loop)
+-        std::vector<ggml_tensor *> dft_idx_vec;
+-        const bool    has_conf_head = hparams.dfly2_conf_enabled && m.conf_proj_w && m.conf_proj_b;
+-
+-        // Precompute h-half of all 4 IntraBlockCorrection projections in ONE batched GEMM outside the slot loop
+-        const bool use_fused_corr = (params.dfly2_corr_h != nullptr && params.dfly2_corr_e != nullptr);
+-        ggml_tensor * corr_h_all  = use_fused_corr ? mul_mat_f32(params.dfly2_corr_h, h_norm_all) : nullptr; // [n_corr_tot, n_draft]
+-        const int64_t n_corr_gate = m.corr_swiglu_gate->ne[1];
+-        const int64_t n_corr_up   = m.corr_swiglu_up->ne[1];
+-        const int64_t n_corr_q    = m.corr_q_proj->ne[1];
+-        const int64_t n_corr_bg   = m.corr_block_gate->ne[1];
+-        const int64_t n_corr_tot  = n_corr_gate + n_corr_up + n_corr_q + n_corr_bg;
+-
+-        // Autoregressive slot-by-slot rollout (slots 1..n_draft, or 2..n_draft in DMTP mode)
+-        const int64_t slot_beg = has_slot1 ? 2 : 1;
+-        for (int64_t slot = slot_beg; slot <= n_draft; ++slot) {
+-            // ne[1] == 1 slice of [n_embd, l_blk] is already contiguous (no ggml_cont needed)
+-            ggml_tensor * h_k    = ggml_view_2d(ctx0, h, n_embd, 1, h->nb[1], slot * h->nb[1]);
+-            ggml_tensor * prev_n = (slot == 1)
+-                ? anchor_norm_e
+-                : ((has_slot1 && slot == 2)
+-                    ? slot1_norm_e
+-                    : build_norm(ggml_get_rows(ctx0, emb_w, prev_idx), m.corr_norm_e, nullptr, LLM_NORM_RMS, -1));
+-
+-            ggml_tensor * sg_lin   = nullptr;
+-            ggml_tensor * su_lin   = nullptr;
+-            ggml_tensor * q_c_lin  = nullptr;
+-            ggml_tensor * gate_lin = nullptr;
+-
+-            if (use_fused_corr) {
+-                ggml_tensor * corr_h_s = ggml_view_2d(ctx0, corr_h_all, n_corr_tot, 1,
+-                        corr_h_all->nb[1], (slot - 1) * corr_h_all->nb[1]);
+-                ggml_tensor * corr_e_s = mul_mat_f32(params.dfly2_corr_e, prev_n); // 1 half-width fused GEMV
+-                ggml_tensor * corr_s   = ggml_add(ctx0, corr_h_s, corr_e_s);       // [n_corr_tot, 1]
+-                const size_t  e_sz     = corr_s->nb[0];
+-                sg_lin   = ggml_view_2d(ctx0, corr_s, n_corr_gate, 1, corr_s->nb[1], 0);
+-                su_lin   = ggml_view_2d(ctx0, corr_s, n_corr_up,   1, corr_s->nb[1], (size_t) n_corr_gate * e_sz);
+-                q_c_lin  = ggml_view_2d(ctx0, corr_s, n_corr_q,    1, corr_s->nb[1], (size_t) (n_corr_gate + n_corr_up) * e_sz);
+-                gate_lin = ggml_view_2d(ctx0, corr_s, n_corr_bg,   1, corr_s->nb[1], (size_t) (n_corr_gate + n_corr_up + n_corr_q) * e_sz);
+-            } else {
+-                ggml_tensor * h_k_n = ggml_view_2d(ctx0, h_norm_all, n_embd, 1, h_norm_all->nb[1], (slot - 1) * h_norm_all->nb[1]);
+-                ggml_tensor * z     = ggml_concat(ctx0, h_k_n, prev_n, 0); // [2*n_embd, 1]
+-                sg_lin   = mul_mat_f32(m.corr_swiglu_gate, z);
+-                su_lin   = mul_mat_f32(m.corr_swiglu_up,   z);
+-                q_c_lin  = mul_mat_f32(m.corr_q_proj,      z);
+-                gate_lin = mul_mat_f32(m.corr_block_gate,  z);
+-            }
+-
+-            // SwiGLU refinement (single fused swiglu_split op)
+-            ggml_tensor * sw_act = ggml_swiglu_split(ctx0, sg_lin, su_lin);
+-            ggml_tensor * out = ggml_add(ctx0, h_k, mul_mat_f32(m.corr_swiglu_down, sw_act));
+-
+-            // Context cross-attention + block prefix attention
+-            ggml_tensor * pos_slot = ggml_view_1d(ctx0, inp_ptr->pos_blk, 1, slot * inp_ptr->pos_blk->nb[0]);
+-            ggml_tensor * q_c_raw = ggml_reshape_3d(ctx0, q_c_lin, head_dim, n_head, 1);
+-            q_c_raw = build_norm(q_c_raw, m.corr_q_norm, nullptr, LLM_NORM_RMS, -1);
+-            q_c_raw = build_rope_dfly2(q_c_raw, pos_slot);
+-            ggml_tensor * q_c     = ggml_permute(ctx0, q_c_raw, 0, 2, 1, 3); // [head_dim, 1, n_head]
+-            ggml_tensor * q_c_ctx = corr_k_rot
+-                ? ggml_permute(ctx0, llama_mul_mat_hadamard(ctx0, q_c_raw, corr_k_rot), 0, 2, 1, 3)
+-                : q_c;
+-
+-            ggml_tensor * ctx_attn = build_gqa_attn(q_c_ctx, corr_ctx_k, corr_ctx_v, inp_ptr->corr_ctx_mask, kq_scale, ci); // [head_dim, n_head, 1]
+-            if (corr_v_rot) {
+-                ctx_attn = llama_mul_mat_hadamard(ctx0, ctx_attn, corr_v_rot);
+-            }
+-
+-            // Prefix slice 0..slot (slot + 1 tokens) in pure F32 using pre-transposed v_pre_t (zero cont/transpose)
+-            ggml_tensor * k_pre_s   = ggml_view_3d(ctx0, k_pre, head_dim, slot + 1, n_head_kv,
+-                    k_pre->nb[1], k_pre->nb[2], 0);
+-            ggml_tensor * v_pre_t_s = ggml_view_3d(ctx0, v_pre_t, slot + 1, head_dim, n_head_kv,
+-                    v_pre_t->nb[1], v_pre_t->nb[2], 0);
+-            ggml_tensor * pre_kq = ggml_mul_mat(ctx0, k_pre_s, q_c); // [slot + 1, 1, n_head]
+-            ggml_prec_set_acc(pre_kq, GGML_PREC_F32);
+-            pre_kq = ggml_soft_max_ext(ctx0, pre_kq, nullptr, kq_scale, 0.0f);
+-            ggml_tensor * pre_kqv = ggml_mul_mat(ctx0, v_pre_t_s, pre_kq); // [head_dim, 1, n_head]
+-            ggml_prec_set_acc(pre_kqv, GGML_PREC_F32);
+-            ggml_tensor * pre_attn = ggml_reshape_3d(ctx0, pre_kqv, head_dim, n_head, 1);
+-
+-            // Per-head gate: tanh(block_gate(z) + block_gate_bias[:, slot])
+-            ggml_tensor * gate_b   = ggml_cont_1d(ctx0,
+-                    ggml_view_2d(ctx0, m.corr_block_gate_bias, 1, n_head,
+-                            m.corr_block_gate_bias->nb[1], slot * m.corr_block_gate_bias->nb[0]),
+-                    n_head); // [n_head]
+-            ggml_tensor * g = ggml_tanh(ctx0, ggml_add(ctx0, gate_lin, gate_b)); // [n_head, 1]
+-            g = ggml_reshape_3d(ctx0, g, 1, n_head, 1);
+-
+-            ggml_tensor * combined = ggml_add(ctx0, ctx_attn, ggml_mul(ctx0, pre_attn, g)); // [head_dim, n_head, 1]
+-            combined = ggml_reshape_2d(ctx0, combined, head_dim * n_head, 1);
+-
+-            ggml_tensor * h_s = ggml_add(ctx0, out, mul_mat_f32(m.corr_o_proj, combined)); // [n_embd, 1]
+-
+-            // Target output_norm + reduced 48k LM head -> greedy argmax -> d2t target token ID
+-            ggml_tensor * hn_s     = build_norm(h_s, model_tgt->output_norm, nullptr, LLM_NORM_RMS, -1);
+-            ggml_tensor * logits_s = mul_mat_f32(lm_head_w, hn_s);
+-            if (!params.dfly2_lm_head) {
+-                ggml_tensor * rows = ggml_reshape_2d(ctx0, logits_s, 1, logits_s->ne[0]);
+-                logits_s = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, rows, m.d2t), m.d2t->ne[0], 1);
+-            }
+-            ggml_tensor * dft_idx  = ggml_argmax(ctx0, logits_s);  // I32 [1]
+-
+-            // Look up target token ID from d2t (scalar I32 -> F32 cast instead of casting full 48k table)
+-            ggml_tensor * tgt_tok_i32 = ggml_get_rows(ctx0, d2t_i32, dft_idx); // I32 [1, 1]
+-            ggml_tensor * tgt_tok_f32 = ggml_cast(ctx0, tgt_tok_i32, GGML_TYPE_F32); // F32 [1, 1]
+-            prev_idx = emb_is_dft ? dft_idx : ggml_reshape_1d(ctx0, tgt_tok_i32, 1);
+-
+-            if (!has_conf_head) {
+-                logits_all = logits_all ? ggml_concat(ctx0, logits_all, logits_s, 1) : logits_s;
+-                dft_idx_vec.push_back(dft_idx);
+-            } else {
+-                draft_h_all = draft_h_all ? ggml_concat(ctx0, draft_h_all, h_s, 1) : h_s;
+-            }
+-            tok_ids_all = tok_ids_all ? ggml_concat(ctx0, tok_ids_all, tgt_tok_f32, 1) : tgt_tok_f32;
+-        }
+-
+-        // 4. Confidence: AcceptRatePredictor head if present, else single batched softmax across all slots
+-        ggml_tensor * conf_probs = nullptr; // F32 [1, n_draft]
+-        if (has_conf_head) {
+-            ggml_tensor * feat = ggml_l2_norm(ctx0, draft_h_all, hparams.f_norm_rms_eps);
+-            ggml_tensor * conf_logits = ggml_add(ctx0, mul_mat_f32(m.conf_proj_w, feat), m.conf_proj_b);
+-            conf_probs = ggml_sigmoid(ctx0, conf_logits); // [1, n_draft]
+-        } else {
+-            ggml_tensor * probs_all = ggml_soft_max(ctx0, logits_all); // F32 [n_vocab_dft, n_draft]
+-            const int64_t n_vocab_dft = probs_all->ne[0];
+-            for (size_t k = 0; k < dft_idx_vec.size(); ++k) {
+-                ggml_tensor * probs_k = ggml_view_2d(ctx0, probs_all, 1, n_vocab_dft, probs_all->nb[0], k * probs_all->nb[1]);
+-                ggml_tensor * p_top1  = ggml_get_rows(ctx0, probs_k, dft_idx_vec[k]); // F32 [1, 1]
+-                conf_probs = conf_probs ? ggml_concat(ctx0, conf_probs, p_top1, 1) : p_top1;
+-            }
+-        }
+-
+-        // Pack [target_tok_id, conf_prob, 0, ...] into res->t_h_nextn [n_embd, n_draft]
+-        // (In DMTP mode, rows 0..n_draft-2 hold slots 2..n_draft and row n_draft-1 is zero-padded.)
+-        ggml_tensor * packed = ggml_concat(ctx0, tok_ids_all, conf_probs, 0); // [2, n_out]
+-        packed = ggml_pad(ctx0, packed, n_embd - 2, has_slot1 ? 1 : 0, 0, 0); // [n_embd, n_draft]
+-
+-        cb(packed, "dfly2_packed", -1);
+-
+-        res->t_h_nextn = packed;
+-        res->t_logits  = nullptr;
+-        ggml_build_forward_expand(gf, packed);
+-    }
+-};
+-
+-std::unique_ptr<llm_graph_context> llama_model_dfly2::build_arch_graph(const llm_graph_params & params) const {
+-    return std::make_unique<graph>(params);
+-}
+-- 
+2.43.0
+
