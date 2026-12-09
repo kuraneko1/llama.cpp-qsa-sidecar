@@ -1,6 +1,6 @@
 # llama.cpp-qsa-sidecar
 
-> **Research Preview** — Clean patch series (`0001`–`0026`) on upstream [`ggml-org/llama.cpp` `b13004` (`a105b1924`)](https://github.com/ggml-org/llama.cpp/commit/a105b1924) adding **Qwen Sparse Attention (QSA)** ([arXiv:2608.30320](https://arxiv.org/abs/2608.30320)), **DFly2** ([arXiv:2611.34776](https://arxiv.org/abs/2611.34776)), and opt-in **DMTP** ([arXiv:2611.37561](https://arxiv.org/abs/2611.37561)) sidecar speculative decoding for **`Qwen3.8-27B`**.  
+> **Research Preview** — Clean patch series (`0001`–`0027`) on upstream [`ggml-org/llama.cpp` `b13004` (`a105b1924`)](https://github.com/ggml-org/llama.cpp/commit/a105b1924) adding **Qwen Sparse Attention (QSA)** ([arXiv:2608.30320](https://arxiv.org/abs/2608.30320)), **DFly2** ([arXiv:2611.34776](https://arxiv.org/abs/2611.34776)), and opt-in **DMTP** ([arXiv:2611.37561](https://arxiv.org/abs/2611.37561)) sidecar speculative decoding for **`Qwen3.8-27B`**.  
 > **Honest status:** On a single V100 32GB, DFly2 delivers **1.46×–1.52×** over QSA baseline with **0 MiB draft KV** and **0 ms draft prefill** (`27.1 GiB` live VRAM at full **262k** context (`4.6 GiB` free)), while Qwen3.8's built-in **MTP (`blk.64`)** remains faster today (**1.68×–1.76×**, zero extra drafter weights).
 
 ![262k Speed & VRAM Overview](assets/dfly2_262k_overview.png)
@@ -125,6 +125,11 @@ LLAMA_DFLY2_DMTP=1 ./build/bin/llama-server -m Qwen3.8-27B-UD-Q4_K_M.gguf \
 | **Target CUDA0 compute buffer (`graph_reserve`)** | **2,013.6 MiB** | **306.6 MiB** | **`-1,707.0 MiB` (`-84.8%`)** |
 | **Host pinned compute buffer (`CUDA_Host`)** | **340.1 MiB** | **83.6 MiB** | **`-256.5 MiB` (`-75.4%`)** |
 | **Live total VRAM @ 256k (`nvidia-smi`)** | **32,124 MiB** | **28,928 MiB** | **`-3,196 MiB` (`3,567 MiB` free)** |
+
+> **262k Compute Buffer Note (`Base Dense` vs `QSA` vs `MTP`):**
+> - **Base Dense (`1,736.0 MiB` at `-ub 1024`, `1,113.0 MiB` at `-ub 128`):** `1,024.0 MiB` is `f16_extra` (`ggml_cuda_flash_attn_ext_get_f16_extra_data()` in `fattn.cu` / `fattn-common.cuh` — shared across all CUDA GPUs, dequantizing 1 full 262k layer of `q8_0` K+V into F16 scratch, `512 + 512 MiB`), plus `512.0 MiB` `kq_mask` (`[262144, 1024]` F16) and `~200 MiB` activations. Because `f16_extra` scales with `n_ctx` (not `n_ubatch`), lowering `-ub 128` still leaves `1,113.0 MiB`.
+> - **QSA (`306.6 MiB`):** `src/models/qsa.cpp` gathers and casts only sparse `kv_union_rows` to F16 before `build_attn_mha`, avoiding both the `1,024 MiB` full-context `f16_extra` and the `512 MiB` full-context `kq_mask`.
+> - **Built-in MTP:** Use `--spec-draft-n-ubatch 128` (`648 → 81 MiB` draft compute) with **F16 draft KV** (default). Quantizing 1-layer MTP KV to `q8_0` saves `480 MiB` of KV (`1,024 → 544 MiB`) but triggers `+1,024 MiB` `f16_extra` in draft compute (`81 → 1,108 MiB`), increasing total VRAM by `+544 MiB`.
 
 ### 262k Sweep (`llama-server`, QSA + DFly2 `Q4_K_M`, `thinking=low`)
 
