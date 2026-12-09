@@ -1,0 +1,1127 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: kuraneko1 <kuraneko1@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 06:10:00 +0900
+Subject: [PATCH 26/26] qsa: direct block-ID dp4a sparse attention and chunked GPU pool_mask
+
+Eliminate the remaining O(L * B) QSA prefill overhead and compute-buffer
+VRAM spike at 262k context:
+
+1. Direct block-ID QSA sparse attention (qsa-attn.cuh, qsa-attn.cu,
+   qsa-attn-kernels.cuh, wired into fattn.cu and qsa.cpp):
+   - Passes [n_top_pool+1, n_tokens] block IDs and a compact
+     [4*(n_top_pool+1), 1, 1, n_tokens] F16 mask directly to CUDA,
+     removing the [n_kv, n_tokens] dense mask scatter and full-cache
+     sparse-index scan (~16 GB/ubatch at 256k).
+   - Enables dp4a Q8_0 K/V path by default (GGML_CUDA_QSA_DP4A=0 opt-out)
+     and gates dispatch on op_params[6] == QSA_ATTN_R to avoid any
+     collision with ggml_flash_attn_ext_rows.
+   - Adds kv_blk_aligned verification in llama_memory_hybrid_idx so
+     direct block-ID dispatch only fires when single-sequence KV pools
+     and tail blocks are 4-aligned and contiguous.
+
+2. Chunked GPU-computed pool_mask (qsa.cpp, llama-memory-hybrid-idx.cpp):
+   - Computes causal block visibility on GPU from tail_idxs in <=64 MiB
+     token chunks, eliminating the 256 MB/ubatch CPU pool_mask fill +
+     PCIe H2D upload and shrinking 262k graph_reserve CUDA compute
+     buffer from 2,013.60 MiB to 306.56 MiB (-84.8%).
+
+---
+diff --git a/ggml/src/ggml-cuda/qsa-attn.cuh b/ggml/src/ggml-cuda/qsa-attn.cuh
+new file mode 100644
+--- /dev/null
++++ b/ggml/src/ggml-cuda/qsa-attn.cuh
+@@ -0,0 +1,8 @@
++#pragma once
++
++#include "common.cuh"
++
++// block-sparse QSA attention: a FLASH_ATTN_EXT node carrying block ids in src[5] (see qsa-attn.cu)
++bool ggml_cuda_qsa_attn_is_sparse(const ggml_tensor * dst);
++bool ggml_cuda_qsa_attn_supported(const ggml_tensor * dst);
++void ggml_cuda_qsa_attn(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+diff --git a/ggml/src/ggml-cuda/qsa-attn.cu b/ggml/src/ggml-cuda/qsa-attn.cu
+new file mode 100644
+--- /dev/null
++++ b/ggml/src/ggml-cuda/qsa-attn.cu
+@@ -0,0 +1,138 @@
++// Block-sparse attention over a Q8_0 K/V cache (QSA): every query attends to its own list of
++// ratio-cell blocks, read straight from the cache. No gathered K/V copy and no cache-sized mask,
++// so the cost follows the selected budget instead of the context length; the same kernel serves
++// decode (a few queries, split over many blocks) and prompt batches.
++//
++// Expressed as a GGML_OP_FLASH_ATTN_EXT node with src[5] = block ids (see ggml_cuda_qsa_attn_is_sparse):
++//   src[0] q     F32  [D, n_head, n_tok]
++//   src[1] k     Q8_0 [D, n_head_kv, n_cells]   (a cache view; cell = block*ratio + c)
++//   src[2] v     Q8_0 [D, n_head_kv, n_cells]
++//   src[3] mask  F16  [n_wblk*ratio, 1, 1, n_tok]  0 or -inf per selected cell
++//   src[5] ids   I32  [n_wblk, n_tok]
++//   dst          F32  [D, n_head, n_tok]
++//   op_params: [0] scale, [6] ratio
++
++#include "qsa-attn.cuh"
++#include "common.cuh"
++
++#include "qsa-attn-kernels.cuh" // [qsa-dp4a] the device code lives there
++#include <atomic> // [qsa-hpw6] one bounded selection diagnostic
++
++bool ggml_cuda_qsa_attn_is_sparse(const ggml_tensor * dst) {
++    return dst->op == GGML_OP_FLASH_ATTN_EXT && dst->src[5] != nullptr && dst->src[5]->type == GGML_TYPE_I32
++        && ggml_get_op_params_i32(dst, 6) == QSA_ATTN_R;
++}
++
++bool ggml_cuda_qsa_attn_supported(const ggml_tensor * dst) {
++    const ggml_tensor * q = dst->src[0];
++    const ggml_tensor * k = dst->src[1];
++    const ggml_tensor * v = dst->src[2];
++    const ggml_tensor * m = dst->src[3];
++    const ggml_tensor * ids = dst->src[5];
++    if (q->type != GGML_TYPE_F32 || (k->type != GGML_TYPE_Q8_0 && k->type != GGML_TYPE_F16) || v->type != k->type || !m || m->type != GGML_TYPE_F16) {
++        return false;
++    }
++    if (q->ne[0] != QSA_ATTN_D || k->ne[0] != QSA_ATTN_D || v->ne[0] != QSA_ATTN_D || ggml_get_op_params_i32(dst, 6) != QSA_ATTN_R) {
++        return false;
++    }
++    const int gqa = q->ne[1] / k->ne[1];
++    // the head groupings instantiated below: 24/12/8/6/4/3/2/1 query heads per KV head (6: 4 GPUs on the KV-duplicated model)
++    if (q->ne[1] % k->ne[1] != 0 || !(gqa == 24 || gqa == 16 || gqa == 12 || gqa == 8 || gqa == 6 || gqa == 4 || gqa == 3 ||
++            gqa == 2 || gqa == 1)) {
++        return false;
++    }
++    return q->nb[0] == sizeof(float) && ggml_is_contiguous(m) && ggml_is_contiguous(ids) &&
++           ids->ne[1] == q->ne[2] && m->ne[0] == ids->ne[0]*QSA_ATTN_R && m->ne[3] == q->ne[2] &&
++           dst->ne[0] == QSA_ATTN_D && dst->ne[1] == q->ne[1] && dst->ne[2] == q->ne[2] && ggml_is_contiguous(dst);
++}
++
++void ggml_cuda_qsa_attn(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    const ggml_tensor * q   = dst->src[0];
++    const ggml_tensor * k   = dst->src[1];
++    const ggml_tensor * v   = dst->src[2];
++    const ggml_tensor * m   = dst->src[3];
++    const ggml_tensor * ids = dst->src[5];
++    GGML_ASSERT(ggml_cuda_qsa_attn_supported(dst));
++
++    float scale;
++    memcpy(&scale, (const float *) dst->op_params + 0, sizeof(float));
++
++    const int n_head = q->ne[1];
++    const int n_tok  = q->ne[2];
++    const int gqa    = n_head / k->ne[1];
++    const int n_wblk = ids->ne[0];
++
++    // 3 heads per warp for gqa 12 (4 warps per block); other group sizes pick a divisor
++    const int hpw   = gqa % 3 == 0 && gqa/3 <= 8 ? 3 : gqa % 4 == 0 && gqa/4 <= 8 ? 4 : gqa % 2 == 0 && gqa/2 <= 8 ? 2 : 1;
++    const int n_grp = gqa / hpw;
++    GGML_ASSERT(n_grp <= 8);
++
++    // enough blocks to fill the GPU: small batches split each query's block list
++    const int n_sm    = ggml_cuda_info().devices[ctx.device].nsm;
++    const int blocks0 = n_tok * (int) k->ne[1];
++    int n_split = std::max(1, std::min(64, (n_sm*8 + blocks0 - 1) / blocks0));
++    // An exhaustive list is used by dense MTP attention. Bound the work and
++    // shared memory per CTA there; the usual ~512-block QSA lists are unchanged.
++    if (k->type == GGML_TYPE_F16 && n_wblk > 1024) {
++        n_split = std::max(n_split, std::min(512, (n_wblk + 127)/128));
++    }
++    n_split = std::min(n_split, n_wblk);
++
++    ggml_cuda_pool_alloc<float>  part_acc(ctx.pool());
++    ggml_cuda_pool_alloc<float2> part_ml(ctx.pool());
++    if (n_split > 1) {
++        part_acc.alloc((size_t) n_tok*n_head*n_split*QSA_ATTN_D);
++        part_ml.alloc((size_t) n_tok*n_head*n_split);
++    }
++
++    const dim3 grid(n_split, k->ne[1], n_tok);
++    const dim3 block(WARP_SIZE, n_grp);
++    cudaStream_t stream = ctx.stream();
++
++    const int    per  = (n_wblk + n_split - 1) / n_split;
++    const size_t smem = (size_t) per*(sizeof(int32_t) + QSA_ATTN_R*sizeof(float));
++    // [qsa-dp4a] env GGML_CUDA_QSA_DP4A=1: q.k with int8 dot products (qsa_attn_kernel_dp4a), same launch shape
++    static const bool use_dp4a = [] {
++        const char * e = getenv("GGML_CUDA_QSA_DP4A");
++        return e == nullptr || atoi(e) != 0;
++    }();
++    // [qsa-hpw6] opt-in; never affects non-dp4a or other GQA shapes.
++    static const bool use_hpw6 = [] {
++        const char * e = getenv("GGML_CUDA_QSA_HPW6");
++        return e != nullptr && atoi(e) != 0;
++    }();
++#define QSA_ARGS (const char *) q->data, (const char *) k->data, (const char *) v->data, (const half *) m->data, \
++        (const int32_t *) ids->data, (float *) dst->data, part_acc.ptr, part_ml.ptr, \
++        n_head, gqa, n_wblk, n_split, q->nb[1], q->nb[2], k->nb[1], k->nb[2], v->nb[1], v->nb[2], \
++        m->nb[3], ids->nb[1], scale
++#define QSA_LAUNCH(HPW, NGRP) \
++    if (k->type == GGML_TYPE_F16) { qsa_attn_kernel<HPW, NGRP, true><<<grid, block, smem, stream>>>(QSA_ARGS); } \
++    else if (use_dp4a) { qsa_attn_kernel_dp4a<HPW, NGRP><<<grid, block, smem, stream>>>(QSA_ARGS); } \
++    else          { qsa_attn_kernel<HPW, NGRP><<<grid, block, smem, stream>>>(QSA_ARGS); }
++    if (k->type == GGML_TYPE_Q8_0 && use_hpw6 && use_dp4a && gqa == 12) {
++        static std::atomic<bool> logged{false};
++        if (!logged.exchange(true, std::memory_order_relaxed)) {
++            GGML_LOG_WARN("[qsa-hpw6] selected dp4a<6,2>: tokens=%d heads=%d kv=%lld splits=%d threads=64 smem=%zu\n",
++                n_tok, n_head, (long long) k->ne[1], n_split, smem);
++        }
++        qsa_attn_kernel_dp4a<6, 2><<<grid, dim3(WARP_SIZE, 2), smem, stream>>>(QSA_ARGS);
++    } else if (hpw == 3 && n_grp == 8) { QSA_LAUNCH(3, 8); }
++    else if (hpw == 3 && n_grp == 4) { QSA_LAUNCH(3, 4); }
++    else if (hpw == 3 && n_grp == 2) { QSA_LAUNCH(3, 2); }
++    else if (hpw == 3 && n_grp == 1) { QSA_LAUNCH(3, 1); }
++    else if (hpw == 4 && n_grp == 1) { QSA_LAUNCH(4, 1); }
++    else if (hpw == 4 && n_grp == 2) { QSA_LAUNCH(4, 2); }
++    else if (hpw == 4 && n_grp == 4) { QSA_LAUNCH(4, 4); }
++    else if (hpw == 2 && n_grp == 4) { QSA_LAUNCH(2, 4); }
++    else if (hpw == 2 && n_grp == 1) { QSA_LAUNCH(2, 1); }
++    else if (hpw == 1 && n_grp == 1) { QSA_LAUNCH(1, 1); }
++    else { GGML_ABORT("qsa attention: unsupported head grouping %d x %d", hpw, n_grp); }
++#undef QSA_LAUNCH
++#undef QSA_ARGS
++    CUDA_CHECK(cudaGetLastError());
++
++    if (n_split > 1) {
++        qsa_attn_combine<<<dim3(n_head, n_tok), QSA_ATTN_D, 0, stream>>>(part_acc.ptr, part_ml.ptr, (float *) dst->data, n_split);
++        CUDA_CHECK(cudaGetLastError());
++    }
++}
+diff --git a/ggml/src/ggml-cuda/qsa-attn-kernels.cuh b/ggml/src/ggml-cuda/qsa-attn-kernels.cuh
+new file mode 100644
+--- /dev/null
++++ b/ggml/src/ggml-cuda/qsa-attn-kernels.cuh
+@@ -0,0 +1,506 @@
++// Device code of the QSA block-sparse attention (qsa-attn.cu): moved here unchanged by patch-mt-qsadp4a.py so that a standalone
++// harness (qsa-bench.cu) can include the kernels; qsa_attn_kernel_dp4a is the [qsa-dp4a] variant.
++#pragma once
++
++#include "common.cuh"
++#include <type_traits>
++
++#define QSA_ATTN_D     256
++#define QSA_ATTN_R     4
++
++static constexpr int qsa_dpl = QSA_ATTN_D / WARP_SIZE; // dims per lane: 8
++
++// raw Q8_0 data of one lane's 8 dims (dims 8*lane .. 8*lane+7) for the R cells of a block,
++// loaded ahead of use so the next block's reads overlap this block's math
++struct qsa_raw {
++    uint32_t q[QSA_ATTN_R][2];
++    float    d[QSA_ATTN_R];
++};
++
++static __device__ __forceinline__ void qsa_load_raw(const char * base, const size_t nb_cell, const int lane, qsa_raw & r) {
++#pragma unroll
++    for (int c = 0; c < QSA_ATTN_R; ++c) {
++        const block_q8_0 * b = (const block_q8_0 *) (base + c*nb_cell) + lane/4;
++        const uint16_t * q16 = (const uint16_t *) (b->qs + (lane % 4)*8);
++        r.q[c][0] = (uint32_t) q16[0] | ((uint32_t) q16[1] << 16);
++        r.q[c][1] = (uint32_t) q16[2] | ((uint32_t) q16[3] << 16);
++        r.d[c]    = __half2float(b->d);
++    }
++}
++
++static __device__ __forceinline__ void qsa_dequant(const qsa_raw & r, const int c, float (&x)[qsa_dpl]) {
++#pragma unroll
++    for (int w = 0; w < 2; ++w) {
++#pragma unroll
++        for (int b = 0; b < 4; ++b) {
++            x[4*w + b] = r.d[c] * (float) (int8_t) ((r.q[c][w] >> (8*b)) & 0xFF);
++        }
++    }
++}
++
++struct qsa_raw_f16 {
++    uint4 words[QSA_ATTN_R];
++};
++
++static __device__ __forceinline__ void qsa_load_raw(const char * base, const size_t nb_cell, const int lane, qsa_raw_f16 & r) {
++#pragma unroll
++    for (int c = 0; c < QSA_ATTN_R; ++c) {
++        r.words[c] = *(const uint4 *) (base + c*nb_cell + lane*qsa_dpl*sizeof(half));
++    }
++}
++
++static __device__ __forceinline__ void qsa_dequant(const qsa_raw_f16 & r, const int c, float (&x)[qsa_dpl]) {
++    const half * values = (const half *) &r.words[c];
++#pragma unroll
++    for (int d = 0; d < qsa_dpl; ++d) {
++        x[d] = __half2float(values[d]);
++    }
++}
++
++template <int HPW, int NGRP, bool CACHE_F16 = false>
++__launch_bounds__(NGRP*WARP_SIZE)
++static __global__ void qsa_attn_kernel(
++        const char * __restrict__ q, const char * __restrict__ k, const char * __restrict__ v,
++        const half * __restrict__ mask, const int32_t * __restrict__ ids, float * __restrict__ dst,
++        float * __restrict__ part_acc, float2 * __restrict__ part_ml,
++        const int n_head, const int gqa, const int n_wblk, const int n_split,
++        const size_t nbq1, const size_t nbq2, const size_t nbk1, const size_t nbk2,
++        const size_t nbv1, const size_t nbv2, const size_t nbm_tok, const size_t nbi_tok,
++        const float scale) {
++    static_assert(HPW*QSA_ATTN_R <= WARP_SIZE, "one lane per (head, cell) score");
++    // one CUDA block per (split, kv head, token); its warps split the kv head's query heads, so they
++    // read the same K/V rows (shared through L1)
++    const int lane  = threadIdx.x;
++    const int split = blockIdx.x;
++    const int h_kv  = blockIdx.y;
++    const int tok   = blockIdx.z;
++    const int h0    = h_kv*gqa + threadIdx.y*HPW;   // first query head of this warp
++
++    __shared__ float red[NGRP][WARP_SIZE][HPW*QSA_ATTN_R + 1];
++
++    // this block's share of the query's block list
++    const int per = (n_wblk + n_split - 1) / n_split;
++    const int j0  = split*per;
++    const int j1  = min(n_wblk, j0 + per);
++
++    // the share's block ids and cell masks, loaded once for all warps of the block
++    extern __shared__ char qsa_smem[];
++    int32_t * s_ids  = (int32_t *) qsa_smem;
++    float   * s_mask = (float *) (s_ids + per);
++    const int32_t * id_t = (const int32_t *) ((const char *) ids + tok*nbi_tok);
++    const half    * m_t  = (const half *) ((const char *) mask + tok*nbm_tok);
++    for (int i = threadIdx.y*WARP_SIZE + lane; i < (j1 - j0)*QSA_ATTN_R; i += NGRP*WARP_SIZE) {
++        s_mask[i] = __half2float(m_t[j0*QSA_ATTN_R + i]);
++        if (i < j1 - j0) {
++            s_ids[i] = id_t[j0 + i];
++        }
++    }
++    __syncthreads();
++
++    float qr[HPW][qsa_dpl];
++#pragma unroll
++    for (int h = 0; h < HPW; ++h) {
++        const float * qh = (const float *) (q + tok*nbq2 + (h0 + h)*nbq1) + lane*qsa_dpl;
++#pragma unroll
++        for (int d = 0; d < qsa_dpl; ++d) {
++            qr[h][d] = qh[d] * scale;
++        }
++    }
++
++    float acc[HPW][qsa_dpl];
++#pragma unroll
++    for (int h = 0; h < HPW; ++h) {
++#pragma unroll
++        for (int d = 0; d < qsa_dpl; ++d) {
++            acc[h][d] = 0.0f;
++        }
++    }
++    // running max and sum of the head this lane scores (lanes h*R .. h*R + R-1 agree)
++    float m_run = -INFINITY;
++    float l_run = 0.0f;
++
++    const int  my_c   = lane % QSA_ATTN_R;
++    const bool scorer = lane < HPW*QSA_ATTN_R;
++
++    // next block with a visible cell (padding blocks are off entirely)
++    auto next_active = [&](int j) {
++        while (j < j1) {
++            const float * mj = s_mask + (j - j0)*QSA_ATTN_R;
++            bool any = false;
++#pragma unroll
++            for (int c = 0; c < QSA_ATTN_R; ++c) {
++                any |= mj[c] != -INFINITY;
++            }
++            if (any) {
++                break;
++            }
++            ++j;
++        }
++        return j;
++    };
++
++    for (int j = next_active(j0); j < j1; j = next_active(j + 1)) {
++        const float mv = s_mask[(j - j0)*QSA_ATTN_R + my_c];
++        // K and V reads both issued before the math
++        const int64_t cell0 = (int64_t) s_ids[j - j0] * QSA_ATTN_R;
++        typename std::conditional<CACHE_F16, qsa_raw_f16, qsa_raw>::type kr, vr;
++        qsa_load_raw(k + cell0*nbk2 + h_kv*nbk1, nbk2, lane, kr);
++        qsa_load_raw(v + cell0*nbv2 + h_kv*nbv1, nbv2, lane, vr);
++
++        // q.k partial sums over this lane's dims, for every (head, cell)
++        float part[HPW][QSA_ATTN_R];
++#pragma unroll
++        for (int c = 0; c < QSA_ATTN_R; ++c) {
++            float kx[qsa_dpl];
++            qsa_dequant(kr, c, kx);
++#pragma unroll
++            for (int h = 0; h < HPW; ++h) {
++                float sacc = 0.0f;
++#pragma unroll
++                for (int d = 0; d < qsa_dpl; ++d) {
++                    sacc += qr[h][d] * kx[d];
++                }
++                part[h][c] = sacc;
++            }
++        }
++        // transpose through shared memory: lane h*R + c sums (h, c) over all lanes
++#pragma unroll
++        for (int h = 0; h < HPW; ++h) {
++#pragma unroll
++            for (int c = 0; c < QSA_ATTN_R; ++c) {
++                red[threadIdx.y][lane][h*QSA_ATTN_R + c] = part[h][c];
++            }
++        }
++        __syncwarp();
++        float s = -INFINITY;
++        if (scorer) {
++            float sum = 0.0f;
++#pragma unroll 8
++            for (int i = 0; i < WARP_SIZE; ++i) {
++                sum += red[threadIdx.y][i][lane];
++            }
++            s = mv == -INFINITY ? -INFINITY : sum + mv;
++        }
++        __syncwarp();
++
++        // online softmax per head over the block's R cells (groups of R lanes)
++        float bmax = s;
++#pragma unroll
++        for (int off = 1; off < QSA_ATTN_R; off <<= 1) {
++            bmax = fmaxf(bmax, __shfl_xor_sync(0xFFFFFFFF, bmax, off));
++        }
++        const float m_new = fmaxf(m_run, bmax);
++        const float alpha = m_new == -INFINITY ? 1.0f : expf(m_run - m_new);
++        const float p     = s == -INFINITY ? 0.0f : expf(s - m_new);
++        float psum = p;
++#pragma unroll
++        for (int off = 1; off < QSA_ATTN_R; off <<= 1) {
++            psum += __shfl_xor_sync(0xFFFFFFFF, psum, off);
++        }
++        l_run = l_run*alpha + psum;
++        m_run = m_new;
++
++        // acc = acc*alpha + sum_c p(h, c) * v_c
++#pragma unroll
++        for (int h = 0; h < HPW; ++h) {
++            const float al = __shfl_sync(0xFFFFFFFF, alpha, h*QSA_ATTN_R);
++#pragma unroll
++            for (int d = 0; d < qsa_dpl; ++d) {
++                acc[h][d] *= al;
++            }
++        }
++#pragma unroll
++        for (int c = 0; c < QSA_ATTN_R; ++c) {
++            float vx[qsa_dpl];
++            qsa_dequant(vr, c, vx);
++#pragma unroll
++            for (int h = 0; h < HPW; ++h) {
++                const float pc = __shfl_sync(0xFFFFFFFF, p, h*QSA_ATTN_R + c);
++#pragma unroll
++                for (int d = 0; d < qsa_dpl; ++d) {
++                    acc[h][d] += pc * vx[d];
++                }
++            }
++        }
++    }
++
++    // per head (m, l) from its scoring lanes
++    float mh[HPW], lh[HPW];
++#pragma unroll
++    for (int h = 0; h < HPW; ++h) {
++        mh[h] = __shfl_sync(0xFFFFFFFF, m_run, h*QSA_ATTN_R);
++        lh[h] = __shfl_sync(0xFFFFFFFF, l_run, h*QSA_ATTN_R);
++    }
++
++    if (n_split == 1) {
++#pragma unroll
++        for (int h = 0; h < HPW; ++h) {
++            const float inv = lh[h] > 0.0f ? 1.0f/lh[h] : 0.0f;
++            float * o = dst + ((int64_t) tok*n_head + h0 + h)*QSA_ATTN_D + lane*qsa_dpl;
++#pragma unroll
++            for (int d = 0; d < qsa_dpl; ++d) {
++                o[d] = acc[h][d]*inv;
++            }
++        }
++        return;
++    }
++
++#pragma unroll
++    for (int h = 0; h < HPW; ++h) {
++        const int64_t row = ((int64_t) tok*n_head + h0 + h)*n_split + split;
++        float * o = part_acc + row*QSA_ATTN_D + lane*qsa_dpl;
++#pragma unroll
++        for (int d = 0; d < qsa_dpl; ++d) {
++            o[d] = acc[h][d];
++        }
++        if (lane == 0) {
++            part_ml[row] = make_float2(mh[h], lh[h]);
++        }
++    }
++}
++
++// one block per (head, token): merge the splits' running softmax states
++static __global__ void qsa_attn_combine(const float * __restrict__ part_acc, const float2 * __restrict__ part_ml,
++        float * __restrict__ dst, const int n_split) {
++    const int64_t row = (int64_t) blockIdx.y*gridDim.x + blockIdx.x;   // tok*n_head + head
++    const float2 * ml = part_ml + row*n_split;
++    float m = -INFINITY;
++    for (int s = 0; s < n_split; ++s) {
++        m = fmaxf(m, ml[s].x);
++    }
++    float l = 0.0f;
++    float o = 0.0f;
++    for (int s = 0; s < n_split; ++s) {
++        const float w = ml[s].x == -INFINITY ? 0.0f : expf(ml[s].x - m);
++        l += w*ml[s].y;
++        o += w*part_acc[(row*n_split + s)*QSA_ATTN_D + threadIdx.x];
++    }
++    dst[row*QSA_ATTN_D + threadIdx.x] = l > 0.0f ? o/l : 0.0f;
++}
++
++// [qsa-dp4a] qsa_attn_kernel with the q.k products done as int8 dot products (see patch-mt-qsadp4a.py): q is quantized once per
++// (head, 32-dim q8 block); K is used as stored (int8 + scale), never dequantized. Everything else is as in qsa_attn_kernel.
++template <int HPW, int NGRP>
++__launch_bounds__(NGRP*WARP_SIZE)
++static __global__ void qsa_attn_kernel_dp4a(
++        const char * __restrict__ q, const char * __restrict__ k, const char * __restrict__ v,
++        const half * __restrict__ mask, const int32_t * __restrict__ ids, float * __restrict__ dst,
++        float * __restrict__ part_acc, float2 * __restrict__ part_ml,
++        const int n_head, const int gqa, const int n_wblk, const int n_split,
++        const size_t nbq1, const size_t nbq2, const size_t nbk1, const size_t nbk2,
++        const size_t nbv1, const size_t nbv2, const size_t nbm_tok, const size_t nbi_tok,
++        const float scale) {
++    static_assert(HPW*QSA_ATTN_R <= WARP_SIZE, "one lane per (head, cell) score");
++    // one CUDA block per (split, kv head, token); its warps split the kv head's query heads, so they
++    // read the same K/V rows (shared through L1)
++    const int lane  = threadIdx.x;
++    const int split = blockIdx.x;
++    const int h_kv  = blockIdx.y;
++    const int tok   = blockIdx.z;
++    const int h0    = h_kv*gqa + threadIdx.y*HPW;   // first query head of this warp
++
++    __shared__ float red[NGRP][WARP_SIZE][HPW*QSA_ATTN_R + 1];
++
++    // this block's share of the query's block list
++    const int per = (n_wblk + n_split - 1) / n_split;
++    const int j0  = split*per;
++    const int j1  = min(n_wblk, j0 + per);
++
++    // the share's block ids and cell masks, loaded once for all warps of the block
++    extern __shared__ char qsa_smem[];
++    int32_t * s_ids  = (int32_t *) qsa_smem;
++    float   * s_mask = (float *) (s_ids + per);
++    const int32_t * id_t = (const int32_t *) ((const char *) ids + tok*nbi_tok);
++    const half    * m_t  = (const half *) ((const char *) mask + tok*nbm_tok);
++    for (int i = threadIdx.y*WARP_SIZE + lane; i < (j1 - j0)*QSA_ATTN_R; i += NGRP*WARP_SIZE) {
++        s_mask[i] = __half2float(m_t[j0*QSA_ATTN_R + i]);
++        if (i < j1 - j0) {
++            s_ids[i] = id_t[j0 + i];
++        }
++    }
++    __syncthreads();
++
++    float qr[HPW][qsa_dpl];
++#pragma unroll
++    for (int h = 0; h < HPW; ++h) {
++        const float * qh = (const float *) (q + tok*nbq2 + (h0 + h)*nbq1) + lane*qsa_dpl;
++#pragma unroll
++        for (int d = 0; d < qsa_dpl; ++d) {
++            qr[h][d] = qh[d] * scale;
++        }
++    }
++
++    // [qsa-dp4a] q as int8 per (head, 32-dim block): this lane's 8 dims lie in q8 block lane/4, whose 4 lanes (4b .. 4b+3) share
++    // the scale d_q = amax/127. Byte i of qq[h][w] is dim 4*w + i of the lane's 8 dims, as in kr.q[c][w] (qsa_load_raw).
++    uint32_t qq[HPW][2];
++    float    dq[HPW];
++#pragma unroll
++    for (int h = 0; h < HPW; ++h) {
++        float amax = 0.0f;
++#pragma unroll
++        for (int d = 0; d < qsa_dpl; ++d) {
++            amax = fmaxf(amax, fabsf(qr[h][d]));
++        }
++#pragma unroll
++        for (int off = 1; off < 4; off <<= 1) {
++            amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFF, amax, off));
++        }
++        dq[h] = amax / 127.0f;
++#pragma unroll
++        for (int w = 0; w < 2; ++w) {
++            uint32_t pk = 0;
++#pragma unroll
++            for (int b = 0; b < 4; ++b) {
++                int qi = dq[h] > 0.0f ? __float2int_rn(qr[h][4*w + b] / dq[h]) : 0;
++                qi = max(-127, min(127, qi));
++                pk |= ((uint32_t) qi & 0xFF) << (8*b);
++            }
++            qq[h][w] = pk;
++        }
++    }
++
++    float acc[HPW][qsa_dpl];
++#pragma unroll
++    for (int h = 0; h < HPW; ++h) {
++#pragma unroll
++        for (int d = 0; d < qsa_dpl; ++d) {
++            acc[h][d] = 0.0f;
++        }
++    }
++    // running max and sum of the head this lane scores (lanes h*R .. h*R + R-1 agree)
++    float m_run = -INFINITY;
++    float l_run = 0.0f;
++
++    const int  my_c   = lane % QSA_ATTN_R;
++    const bool scorer = lane < HPW*QSA_ATTN_R;
++
++    // next block with a visible cell (padding blocks are off entirely)
++    auto next_active = [&](int j) {
++        while (j < j1) {
++            const float * mj = s_mask + (j - j0)*QSA_ATTN_R;
++            bool any = false;
++#pragma unroll
++            for (int c = 0; c < QSA_ATTN_R; ++c) {
++                any |= mj[c] != -INFINITY;
++            }
++            if (any) {
++                break;
++            }
++            ++j;
++        }
++        return j;
++    };
++
++    for (int j = next_active(j0); j < j1; j = next_active(j + 1)) {
++        const float mv = s_mask[(j - j0)*QSA_ATTN_R + my_c];
++        // K and V reads both issued before the math
++        const int64_t cell0 = (int64_t) s_ids[j - j0] * QSA_ATTN_R;
++        qsa_raw kr, vr;
++        qsa_load_raw(k + cell0*nbk2 + h_kv*nbk1, nbk2, lane, kr);
++        qsa_load_raw(v + cell0*nbv2 + h_kv*nbv1, nbv2, lane, vr);
++
++        // [qsa-dp4a] q.k partial sums over this lane's dims, for every (head, cell): 8 int8 products per __dp4a pair, no K dequant
++        float part[HPW][QSA_ATTN_R];
++#pragma unroll
++        for (int c = 0; c < QSA_ATTN_R; ++c) {
++#pragma unroll
++            for (int h = 0; h < HPW; ++h) {
++                const int dot = __dp4a((int) kr.q[c][0], (int) qq[h][0], __dp4a((int) kr.q[c][1], (int) qq[h][1], 0));
++                part[h][c] = (float) dot * (kr.d[c] * dq[h]);
++            }
++        }
++        // transpose through shared memory: lane h*R + c sums (h, c) over all lanes
++#pragma unroll
++        for (int h = 0; h < HPW; ++h) {
++#pragma unroll
++            for (int c = 0; c < QSA_ATTN_R; ++c) {
++                red[threadIdx.y][lane][h*QSA_ATTN_R + c] = part[h][c];
++            }
++        }
++        __syncwarp();
++        float s = -INFINITY;
++        if (scorer) {
++            float sum = 0.0f;
++#pragma unroll 8
++            for (int i = 0; i < WARP_SIZE; ++i) {
++                sum += red[threadIdx.y][i][lane];
++            }
++            s = mv == -INFINITY ? -INFINITY : sum + mv;
++        }
++        __syncwarp();
++
++        // online softmax per head over the block's R cells (groups of R lanes)
++        float bmax = s;
++#pragma unroll
++        for (int off = 1; off < QSA_ATTN_R; off <<= 1) {
++            bmax = fmaxf(bmax, __shfl_xor_sync(0xFFFFFFFF, bmax, off));
++        }
++        const float m_new = fmaxf(m_run, bmax);
++        const float alpha = m_new == -INFINITY ? 1.0f : expf(m_run - m_new);
++        const float p     = s == -INFINITY ? 0.0f : expf(s - m_new);
++        float psum = p;
++#pragma unroll
++        for (int off = 1; off < QSA_ATTN_R; off <<= 1) {
++            psum += __shfl_xor_sync(0xFFFFFFFF, psum, off);
++        }
++        l_run = l_run*alpha + psum;
++        m_run = m_new;
++
++        // acc = acc*alpha + sum_c p(h, c) * v_c
++#pragma unroll
++        for (int h = 0; h < HPW; ++h) {
++            const float al = __shfl_sync(0xFFFFFFFF, alpha, h*QSA_ATTN_R);
++#pragma unroll
++            for (int d = 0; d < qsa_dpl; ++d) {
++                acc[h][d] *= al;
++            }
++        }
++#pragma unroll
++        for (int c = 0; c < QSA_ATTN_R; ++c) {
++            float vx[qsa_dpl];
++            qsa_dequant(vr, c, vx);
++#pragma unroll
++            for (int h = 0; h < HPW; ++h) {
++                const float pc = __shfl_sync(0xFFFFFFFF, p, h*QSA_ATTN_R + c);
++#pragma unroll
++                for (int d = 0; d < qsa_dpl; ++d) {
++                    acc[h][d] += pc * vx[d];
++                }
++            }
++        }
++    }
++
++    // per head (m, l) from its scoring lanes
++    float mh[HPW], lh[HPW];
++#pragma unroll
++    for (int h = 0; h < HPW; ++h) {
++        mh[h] = __shfl_sync(0xFFFFFFFF, m_run, h*QSA_ATTN_R);
++        lh[h] = __shfl_sync(0xFFFFFFFF, l_run, h*QSA_ATTN_R);
++    }
++
++    if (n_split == 1) {
++#pragma unroll
++        for (int h = 0; h < HPW; ++h) {
++            const float inv = lh[h] > 0.0f ? 1.0f/lh[h] : 0.0f;
++            float * o = dst + ((int64_t) tok*n_head + h0 + h)*QSA_ATTN_D + lane*qsa_dpl;
++#pragma unroll
++            for (int d = 0; d < qsa_dpl; ++d) {
++                o[d] = acc[h][d]*inv;
++            }
++        }
++        return;
++    }
++
++#pragma unroll
++    for (int h = 0; h < HPW; ++h) {
++        const int64_t row = ((int64_t) tok*n_head + h0 + h)*n_split + split;
++        float * o = part_acc + row*QSA_ATTN_D + lane*qsa_dpl;
++#pragma unroll
++        for (int d = 0; d < qsa_dpl; ++d) {
++            o[d] = acc[h][d];
++        }
++        if (lane == 0) {
++            part_ml[row] = make_float2(mh[h], lh[h]);
++        }
++    }
++}
+diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
+--- a/ggml/src/ggml-cuda/fattn.cu
++++ b/ggml/src/ggml-cuda/fattn.cu
+@@ -4,6 +4,7 @@
+ #include "fattn-tile.cuh"
+ #include "fattn-vec.cuh"
+ #include "fattn.cuh"
++#include "qsa-attn.cuh"
+ 
+ #if !defined(GGML_USE_MUSA)
+ 
+@@ -910,6 +911,9 @@
+ 
+ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * dst) {
+     GGML_ASSERT(dst->op == GGML_OP_FLASH_ATTN_EXT);
++    if (ggml_cuda_qsa_attn_is_sparse(dst)) {
++        return ggml_nbytes(dst);
++    }
+ 
+     const ggml_tensor * Q = dst->src[0];
+     const ggml_tensor * K = dst->src[1];
+@@ -946,6 +950,10 @@
+ 
+ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+     ggml_cuda_set_device(ctx.device);
++    if (ggml_cuda_qsa_attn_is_sparse(dst)) {
++        ggml_cuda_qsa_attn(ctx, dst);
++        return;
++    }
+     switch (ggml_cuda_get_best_fattn_kernel(ggml_cuda_get_device(), dst)) {
+         case BEST_FATTN_KERNEL_NONE:
+             GGML_ABORT("fatal error");
+@@ -962,5 +970,8 @@
+ }
+ 
+ bool ggml_cuda_flash_attn_ext_supported(int device, const ggml_tensor * dst) {
++    if (ggml_cuda_qsa_attn_is_sparse(dst)) {
++        return ggml_cuda_qsa_attn_supported(dst);
++    }
+     return ggml_cuda_get_best_fattn_kernel(device, dst) != BEST_FATTN_KERNEL_NONE;
+ }
+diff --git a/src/llama-memory-hybrid-idx.h b/src/llama-memory-hybrid-idx.h
+--- a/src/llama-memory-hybrid-idx.h
++++ b/src/llama-memory-hybrid-idx.h
+@@ -213,6 +213,7 @@
+     uint32_t get_n_kpool_new() const; // Pools to re-pool this ubatch, padded to a stable bound, never below 1.
+     uint32_t get_n_kpool_dense() const; // Tokens of this ubatch that attend densely, see get_kpool_mm_dense().
+     bool     get_kpool_blk_contiguous() const; // True when active pools live contiguously at blk_k[0..n_pool-1].
++    bool     get_kpool_kv_blk_aligned() const; // True when single-seq KV pools/tails are 4-aligned contiguous blocks.
+     uint32_t get_kpool_n_vis_tok0() const; // Visible pool count for token 0 (single-token decode).
+     // dense_pick (I32 [n_tokens]): i for a token that takes its selection, n_tokens + i for one that attends densely
+     void set_input_kpool_dense(ggml_tensor * dense_pick, const llama_ubatch * ubatch) const;
+diff --git a/src/llama-memory-hybrid-idx.cpp b/src/llama-memory-hybrid-idx.cpp
+--- a/src/llama-memory-hybrid-idx.cpp
++++ b/src/llama-memory-hybrid-idx.cpp
+@@ -474,6 +474,7 @@
+     uint32_t n_new          = 0;
+     uint32_t n_new_g        = 1; // graph size of the new pool list, stable across decode steps
+     bool     blk_contiguous = false; // true when active pools occupy blk_k[0..n_pool_ub-1] contiguously
++    bool     kv_blk_aligned = false; // true when single-seq KV pools/tails are 4-aligned contiguous blocks
+     uint32_t n_vis_tok0     = 0;     // visible pools for token 0 (single-token decode)
+ 
+     std::vector<uint8_t> dense; // per token of the ubatch, whether it attends densely
+@@ -725,6 +726,8 @@
+         st.n_pool_ub   = st.n_pool_real;
+         st.n_new   = st.n_pool_real;
+         st.n_new_g = std::max(st.n_new, 1u);
++        st.blk_contiguous = (mem->get_blk_n_slots() > 0 && idx->get_n_stream() == 1);
++        st.kv_blk_aligned = (idx->get_n_stream() == 1 && idx->get_n_seq_max() == 1 && mem->get_kpool() == 4 && mem->get_kpool_own_block());
+         kpool_st = std::make_unique<kpool_state>(std::move(st));
+         i_kpool  = 0;
+     }
+@@ -1014,6 +1017,55 @@
+         st.blk_contiguous = contig && (ip_chk == st.n_pool_ub);
+     }
+ 
++    // Check if single-sequence KV cells are 4-aligned contiguous blocks (pool pi == cells [4*pi..4*pi+3])
++    // and every token tail block [b0..b0+3] is 4-aligned and in-bounds of n_kv, enabling direct block-ID QSA attention.
++    st.kv_blk_aligned = false;
++    if (ubatch.n_seqs_unq == 1u && kpool == 4 && st.n_pool_ub > 0 && by_order && mem->get_kpool_own_block()) {
++        const llama_seq_id s = ubatch.seq_id[0][0];
++        const auto & sq = lay.seqs[s];
++        const uint32_t n_kv_cur = get_idx()->get_n_kv();
++        if (sq.strm == 0 && sq.pools.size() == st.n_pool_ub) {
++            bool aligned = true;
++            for (size_t pi = 0; pi < sq.pools.size() && aligned; ++pi) {
++                const uint32_t j = sq.pools[pi];
++                const uint32_t base = (uint32_t) (pi * 4);
++                if (base + 3 >= n_kv_cur) {
++                    aligned = false;
++                    break;
++                }
++                for (uint32_t c = 0; c < 4; ++c) {
++                    if (sq.cells[j + c].second != base + c) {
++                        aligned = false;
++                        break;
++                    }
++                }
++            }
++            if (aligned) {
++                const uint32_t n_tps = (uint32_t) sinfo->size();
++                for (uint32_t i = 0; i < ubatch.n_tokens && aligned; ++i) {
++                    const int64_t r = kpool_rank(sq.cells, ubatch.pos[i], sinfo->idxs[i / n_tps][i % n_tps]);
++                    if (r < 0) {
++                        aligned = false;
++                        break;
++                    }
++                    const uint32_t b0 = (uint32_t) ((r / 4) * 4);
++                    if (b0 + 3 >= n_kv_cur) {
++                        aligned = false;
++                        break;
++                    }
++                    const uint32_t c_end = (uint32_t) (r - b0);
++                    for (uint32_t c = 0; c <= c_end; ++c) {
++                        if (sq.cells[b0 + c].second != b0 + c) {
++                            aligned = false;
++                            break;
++                        }
++                    }
++                }
++            }
++            st.kv_blk_aligned = aligned;
++        }
++    }
++
+     // Visible pool count for token 0 (used in single-token decode to skip dead-slot filtering when all top-k are live)
+     st.n_vis_tok0 = 0;
+     if (ubatch.n_tokens == 1) {
+@@ -1055,6 +1107,10 @@
+     return kpool_cur().blk_contiguous;
+ }
+ 
++bool llama_memory_hybrid_idx_context::get_kpool_kv_blk_aligned() const {
++    return kpool_cur().kv_blk_aligned;
++}
++
+ uint32_t llama_memory_hybrid_idx_context::get_kpool_n_vis_tok0() const {
+     return kpool_cur().n_vis_tok0;
+ }
+diff --git a/src/models/qsa.cpp b/src/models/qsa.cpp
+--- a/src/models/qsa.cpp
++++ b/src/models/qsa.cpp
+@@ -46,6 +46,7 @@
+         res &= n_kv              == idx->get_n_kv();
+         res &= n_new             == mctx->get_n_kpool_new();
+         res &= blk_contiguous    == mctx->get_kpool_blk_contiguous();
++        res &= kv_blk_aligned    == mctx->get_kpool_kv_blk_aligned();
+ 
+         bool any_output_qsa_sel_cur = false;
+         if (params.n_outputs > 0) {
+@@ -65,7 +66,9 @@
+ 
+         if (!all_short_dense) {
+             res &= n_pool            == mctx->get_n_kpool();
+-            res &= pool_mask->ne[1]  == params.ubatch.n_tokens;
++            if (pool_mask != nullptr) {
++                res &= pool_mask->ne[1] == params.ubatch.n_tokens;
++            }
+             res &= tail_idxs->ne[1]  == params.ubatch.n_tokens;
+             const uint32_t n_top_pool_cur = std::min<uint32_t>(mctx->get_n_kpool(), top_k_pools);
+             const bool all_top_live_cur   = (params.ubatch.n_tokens == 1) && (mctx->get_kpool_n_vis_tok0() >= n_top_pool_cur);
+@@ -108,6 +111,11 @@
+ 
+     // set by build_qsa_sel when multi-token verify (T=2..8) compacts K/V to a static union of top-K cells
+     ggml_tensor * kv_union_rows = nullptr; // I32 [n_union]
++    ggml_tensor * blk_ids       = nullptr; // I32 [n_top_pool+1, n_tokens] per-layer block IDs for direct block-sparse QSA attention
++    ggml_tensor * tail_blk_f_sh = nullptr; // F32 [1, n_tokens] shared tail block IDs (float)
++    ggml_tensor * tail_blk_i_sh = nullptr; // I32 [1, n_tokens] shared tail block IDs (int32)
++    ggml_tensor * live_tail_2d  = nullptr; // F32 [4, n_tokens] shared causal tail live mask
++    ggml_tensor * gpu_pool_mask = nullptr; // F32 [n_pool, n_tokens] GPU-computed causal pool mask (zero PCIe H2D)
+ 
+     // Layer-invariant tensors built once per graph and shared across all QSA layers
+     ggml_tensor * pzero_shared     = nullptr; // F32 [idx_dim, n_tokens]
+@@ -129,6 +137,8 @@
+     uint32_t n_sel           = 0;
+     uint32_t n_kv            = 0;
+     bool     blk_contiguous  = false;
++    bool     kv_blk_aligned  = false;
++    bool     use_gpu_pmask   = false;
+     bool     all_top_live    = false;
+     bool     single_seq_unq  = false;
+     bool     all_short_dense = false;
+@@ -154,6 +164,7 @@
+     const uint32_t n_top_pool = std::min<uint32_t>(n_pool, hparams.indexer_top_k / kpool);
+     inp->n_sel          = kpool*n_top_pool + n_tail;
+     inp->blk_contiguous = mctx_hyb->get_kpool_blk_contiguous();
++    inp->kv_blk_aligned = mctx_hyb->get_kpool_kv_blk_aligned();
+     inp->all_top_live   = (n_tokens == 1) && (mctx_hyb->get_kpool_n_vis_tok0() >= n_top_pool);
+     inp->single_seq_unq = (ubatch.n_seqs_unq == 1u);
+ 
+@@ -175,6 +186,14 @@
+     // Only create scoring/selection inputs when at least one layer will consume them.
+     // Leaving unconsumed dynamic-size input leafs in gf can cause ggml_gallocr to reuse stale
+     // offsets when n_pool grows on graph rebuilds.
++    inp->use_gpu_pmask = !inp->all_short_dense
++            && hparams.indexer_kpool_own_block
++            && kpool == 4
++            && n_tail == 4
++            && inp->kv_blk_aligned
++            && n_tokens > 8
++            && hparams.indexer_fp32
++            && cparams.causal_attn;
+     if (!inp->all_short_dense) {
+         if (!inp->blk_contiguous) {
+             inp->pool_cells = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_pool);
+@@ -182,13 +201,15 @@
+             ggml_build_forward_expand(gf, inp->pool_cells);
+         }
+         inp->pool_idxs = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, n_pool);
+-        inp->pool_mask = ggml_new_tensor_2d(ctx0, hparams.indexer_fp32 ? GGML_TYPE_F32 : GGML_TYPE_F16, n_pool, n_tokens);
+-        inp->tail_idxs = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, n_tail, n_tokens);
+         ggml_set_input(inp->pool_idxs);
+-        ggml_set_input(inp->pool_mask);
+-        ggml_set_input(inp->tail_idxs);
+         ggml_build_forward_expand(gf, inp->pool_idxs);
+-        ggml_build_forward_expand(gf, inp->pool_mask);
++        if (!inp->use_gpu_pmask) {
++            inp->pool_mask = ggml_new_tensor_2d(ctx0, hparams.indexer_fp32 ? GGML_TYPE_F32 : GGML_TYPE_F16, n_pool, n_tokens);
++            ggml_set_input(inp->pool_mask);
++            ggml_build_forward_expand(gf, inp->pool_mask);
++        }
++        inp->tail_idxs = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, n_tail, n_tokens);
++        ggml_set_input(inp->tail_idxs);
+         ggml_build_forward_expand(gf, inp->tail_idxs);
+     }
+ 
+@@ -342,6 +363,7 @@
+     if (short_dense) {
+         inp_kpool->kv_rows       = nullptr;
+         inp_kpool->kv_union_rows = nullptr;
++        inp_kpool->blk_ids       = nullptr;
+         return nullptr;
+     }
+ 
+@@ -362,18 +384,54 @@
+ 
+     // the reference sums the rectified head scores unweighted, scaled by 1/sqrt(head_dim),
+     // which is the lightning indexer with every head weight set to that scale
+-    ggml_tensor * score = nullptr; // [n_pool, n_tokens]
+-    if (hparams.indexer_fp32) {
+-        score = build_qsa_score_f32(ctx0, q, pooled, inp_kpool->pool_mask, 1.0f/sqrtf((float) idx_dim));
++    const int64_t n_top_pool = std::min<int64_t>(n_pool, hparams.indexer_top_k / kpool);
++    ggml_tensor * score = nullptr; // [n_pool, n_tokens] (null when chunked GPU-mask path produces top_k + top_score_ch directly)
++    ggml_tensor * top_k = nullptr; // [n_top_pool, n_tokens]
++    ggml_tensor * top_score_pre = nullptr; // F32 [1, n_top_pool, n_tokens] when chunked
++
++    if (inp_kpool->use_gpu_pmask) {
++        if (!inp_kpool->tail_blk_i_sh) {
++            ggml_tensor * tail_f   = ggml_cast(ctx0, inp_kpool->tail_idxs, GGML_TYPE_F32);
++            inp_kpool->live_tail_2d  = ggml_clamp(ctx0, ggml_scale_bias(ctx0, tail_f, -1.0f, (float) inp_kpool->n_kv), 0.0f, 1.0f);
++            ggml_tensor * n_tail_f = ggml_sum_rows(ctx0, inp_kpool->live_tail_2d); // F32 [1, n_tokens] = (rank % 4) + 1
++            ggml_tensor * tail0    = ggml_cont(ctx0, ggml_view_2d(ctx0, tail_f, 1, n_tokens, tail_f->nb[1], 0)); // F32 [1, n_tokens] = rank
++            ggml_tensor * b0_f     = ggml_scale_bias(ctx0, ggml_sub(ctx0, tail0, n_tail_f), 1.0f, 1.0f); // (rank/4)*4
++            ggml_tensor * tail_bf  = ggml_scale(ctx0, b0_f, 0.25f); // exact integer block id
++            inp_kpool->tail_blk_f_sh = tail_bf;
++            inp_kpool->tail_blk_i_sh = ggml_cast(ctx0, tail_bf, GGML_TYPE_I32);
++            ggml_tensor * own_done = ggml_cont(ctx0, ggml_view_2d(ctx0, inp_kpool->live_tail_2d, 1, n_tokens, inp_kpool->live_tail_2d->nb[1], 3*inp_kpool->live_tail_2d->nb[0]));
++            inp_kpool->gpu_pool_mask = ggml_add(ctx0, tail_bf, own_done); // reuse field to store shared vis F32 [1, n_tokens]
++        }
++        ggml_tensor * vis_all = inp_kpool->gpu_pool_mask; // F32 [1, n_tokens]
++        // Chunk along n_tokens so [n_pool, n_idx_h, chunk] stays <= 64 MiB (saves >1 GiB VRAM at 262k!)
++        const int64_t chunk = std::max<int64_t>(1, std::min<int64_t>(n_tokens,
++                (int64_t) (64ULL << 20) / std::max<int64_t>(1, n_pool * n_idx_h * (int64_t) sizeof(float))));
++        ggml_tensor * pidx_1d = ggml_arange(ctx0, 0.0f, (float) n_pool, 1.0f);
++        for (int64_t t0 = 0; t0 < n_tokens; t0 += chunk) {
++            const int64_t nt = std::min<int64_t>(chunk, n_tokens - t0);
++            ggml_tensor * qc   = ggml_view_3d(ctx0, q, idx_dim, n_idx_h, nt, q->nb[1], q->nb[2], t0*q->nb[2]);
++            ggml_tensor * visc = ggml_view_2d(ctx0, vis_all, 1, nt, vis_all->nb[1], t0*vis_all->nb[1]);
++            ggml_tensor * pidx = ggml_repeat_4d(ctx0, pidx_1d, n_pool, nt, 1, 1);
++            ggml_tensor * seen = ggml_step(ctx0, ggml_scale_bias(ctx0, ggml_sub(ctx0, pidx, visc), -1.0f, -0.5f));
++            ggml_tensor * pmsk = ggml_log(ctx0, seen); // 0.0f for p < vis, -INFINITY for p >= vis
++            ggml_tensor * sc   = build_qsa_score_f32(ctx0, qc, pooled, pmsk, 1.0f/sqrtf((float) idx_dim)); // [n_pool, nt]
++            ggml_tensor * tc   = ggml_top_k(ctx0, sc, n_top_pool); // [n_top_pool, nt]
++            ggml_tensor * tsc  = ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, sc, 1, n_pool, nt), tc); // [1, n_top_pool, nt]
++            top_k         = top_k         ? ggml_concat(ctx0, top_k, tc, 1)          : tc;
++            top_score_pre = top_score_pre ? ggml_concat(ctx0, top_score_pre, tsc, 2) : tsc;
++        }
++        cb(top_k, "indexer_top_k", il);
+     } else {
+-        ggml_tensor * weights = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_idx_h, n_tokens), 1.0f/sqrtf((float) idx_dim));
+-        score = ggml_lightning_indexer(ctx0, q, pooled, weights, inp_kpool->pool_mask);
++        if (hparams.indexer_fp32) {
++            score = build_qsa_score_f32(ctx0, q, pooled, inp_kpool->pool_mask, 1.0f/sqrtf((float) idx_dim));
++        } else {
++            ggml_tensor * weights = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_idx_h, n_tokens), 1.0f/sqrtf((float) idx_dim));
++            score = ggml_lightning_indexer(ctx0, q, pooled, weights, inp_kpool->pool_mask);
++        }
++        cb(score, "indexer_score", il);
++        top_k = ggml_top_k(ctx0, score, n_top_pool); // [n_top_pool, n_tokens], unordered
++        cb(top_k, "indexer_top_k", il);
+     }
+-    cb(score, "indexer_score", il);
+-
+-    const int64_t n_top_pool = std::min<int64_t>(n_pool, hparams.indexer_top_k / kpool);
+-    ggml_tensor * top_k = ggml_top_k(ctx0, score, n_top_pool); // [n_top_pool, n_tokens], unordered
+-    cb(top_k, "indexer_top_k", il);
+ 
+     // Export selected cell indices [n_sel, n_tokens] (-1 for invalid/duplicate slots) when requested (e.g. DFly2 drafter).
+     if (n_outputs > 0 && il >= 0 && (size_t) il < cparams.output_qsa_sel.size() && cparams.output_qsa_sel[il] && !inp_kpool->dense_pick) {
+@@ -383,7 +441,7 @@
+                 ggml_get_rows(ctx0, inp_kpool->pool_idxs, ggml_reshape_1d(ctx0, top_k, n_top_pool*n_tokens)),
+                 kpool*n_top_pool, n_tokens); // I32 [kpool*n_top_pool, n_tokens]
+ 
+-        ggml_tensor * top_score = ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, score, 1, n_pool, n_tokens), top_k); // F32 [1, n_top_pool, n_tokens]
++        ggml_tensor * top_score = top_score_pre ? top_score_pre : ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, score, 1, n_pool, n_tokens), top_k); // F32 [1, n_top_pool, n_tokens]
+         ggml_tensor * live_pool = ggml_clamp(ctx0, ggml_scale_bias(ctx0, top_score, 1.0f, 1.0f), 0.0f, 1.0f);
+         live_pool = ggml_reshape_2d(ctx0, ggml_repeat_4d(ctx0, live_pool, kpool, n_top_pool, n_tokens, 1), kpool*n_top_pool, n_tokens);
+ 
+@@ -418,6 +476,7 @@
+ 
+     inp_kpool->kv_rows       = nullptr;
+     inp_kpool->kv_union_rows = nullptr;
++    inp_kpool->blk_ids       = nullptr;
+ 
+     // Single-token decode beyond the selection budget: pass the selected cell indices directly to
+     // ggml_flash_attn_ext_rows (kv_rows) instead of scattering a full [n_kv, 1] mask. Works on all
+@@ -518,6 +577,64 @@
+         return mask;
+     }
+ 
++    // Direct block-ID sparse attention for prefill (n_tokens > 8): passes [n_top_pool+1, n_tokens]
++    // block IDs + [4*(n_top_pool+1), 1, 1, n_tokens] F16 mask straight to qsa-attn.cu, eliminating the
++    // O(n_kv * n_tokens) dense mask scatter and full-cache sparse-index scan.
++    static const bool direct_blk_enabled = []() {
++        const char * env = std::getenv("LLAMA_QSA_DIRECT_BLK");
++        return !env || std::atoi(env) != 0;
++    }();
++    static const int64_t direct_blk_min_kv = []() -> int64_t {
++        const char * env = std::getenv("LLAMA_QSA_DIRECT_BLK_MIN_KV");
++        return env ? std::max<int64_t>(0, std::atoll(env)) : 0;
++    }();
++    const ggml_type kv_tk = mctx_hyb->get_attn()->type_k();
++    const ggml_type kv_tv = mctx_hyb->get_attn()->type_v();
++    if (direct_blk_enabled
++            && hparams.indexer_kpool_own_block
++            && cparams.flash_attn
++            && kpool == 4
++            && n_tokens > 8
++            && !inp_kpool->dense_pick
++            && inp_kpool->kv_blk_aligned
++            && (int64_t) inp_kpool->n_kv > direct_blk_min_kv
++            && ggml_backend_dev_type(model.dev_layer(il)) == GGML_BACKEND_DEVICE_TYPE_GPU
++            && hparams.n_embd_head_k(il) == 256
++            && hparams.n_embd_head_v(il) == 256
++            && (kv_tk == GGML_TYPE_Q8_0 || kv_tk == GGML_TYPE_F16)
++            && kv_tv == kv_tk) {
++        const int64_t n_kv = inp_kpool->n_kv;
++        if (!inp_kpool->tail_blk_i_sh) {
++            ggml_tensor * tail_f   = ggml_cast(ctx0, inp_kpool->tail_idxs, GGML_TYPE_F32);
++            inp_kpool->live_tail_2d  = ggml_clamp(ctx0, ggml_scale_bias(ctx0, tail_f, -1.0f, (float) n_kv), 0.0f, 1.0f);
++            ggml_tensor * n_tail_f = ggml_sum_rows(ctx0, inp_kpool->live_tail_2d);
++            ggml_tensor * tail0    = ggml_cont(ctx0, ggml_view_2d(ctx0, tail_f, 1, n_tokens, tail_f->nb[1], 0));
++            ggml_tensor * b0_f     = ggml_scale_bias(ctx0, ggml_sub(ctx0, tail0, n_tail_f), 1.0f, 1.0f);
++            ggml_tensor * tail_bf  = ggml_scale(ctx0, b0_f, 0.25f);
++            inp_kpool->tail_blk_f_sh = tail_bf;
++            inp_kpool->tail_blk_i_sh = ggml_cast(ctx0, tail_bf, GGML_TYPE_I32);
++        }
++
++        ggml_tensor * top_score = top_score_pre ? top_score_pre : ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, score, 1, n_pool, n_tokens), top_k); // F32 [1, n_top_pool, n_tokens]
++        ggml_tensor * live_top  = ggml_clamp(ctx0, ggml_scale_bias(ctx0, top_score, 1.0f, 1.0f), 0.0f, 1.0f);
++        ggml_tensor * top_f     = ggml_cast(ctx0, top_k, GGML_TYPE_F32);
++        ggml_tensor * not_own   = ggml_clamp(ctx0, ggml_abs(ctx0, ggml_sub(ctx0, top_f, inp_kpool->tail_blk_f_sh)), 0.0f, 1.0f);
++        live_top = ggml_mul(ctx0, ggml_reshape_2d(ctx0, live_top, n_top_pool, n_tokens), not_own);
++        ggml_tensor * live_top4 = ggml_reshape_2d(ctx0,
++                ggml_repeat_4d(ctx0, ggml_reshape_3d(ctx0, live_top, 1, n_top_pool, n_tokens), 4, n_top_pool, n_tokens, 1),
++                4*n_top_pool, n_tokens);
++
++        ggml_tensor * ids      = ggml_concat(ctx0, top_k, inp_kpool->tail_blk_i_sh, 0); // I32 [n_top_pool+1, n_tokens]
++        ggml_tensor * live_all = ggml_concat(ctx0, live_top4, inp_kpool->live_tail_2d, 0); // F32 [4*(n_top_pool+1), n_tokens]
++        ggml_tensor * mask     = ggml_cast(ctx0, ggml_log(ctx0, live_all), GGML_TYPE_F16);
++        mask                   = ggml_reshape_4d(ctx0, mask, 4*(n_top_pool + 1), 1, 1, n_tokens);
++
++        inp_kpool->blk_ids = ids;
++        cb(ids,  "indexer_blk_ids", il);
++        cb(mask, "indexer_blk_mask", il);
++        return mask;
++    }
++
+     // tokens that attend densely take their row of the standard mask instead of the selection
+     auto route_dense = [&](ggml_tensor * sel) {
+         if (!inp_kpool->dense_pick) {
+@@ -591,7 +708,7 @@
+ 
+     // keep the cells of the live picked pools and the tail, -inf elsewhere
+     // all retained cells are in the token's sequence, so the kq_mask is not needed
+-    if (cparams.fused_top_k_mask) {
++    if (cparams.fused_top_k_mask && score != nullptr) {
+         GGML_ASSERT(kpool*n_top_pool + inp_kpool->tail_idxs->ne[0] == inp_kpool->n_sel);
+ 
+         ggml_tensor * keep = ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, type_mask, inp_kpool->n_kv), 0.0f);
+@@ -632,7 +749,7 @@
+     // top_k fills a short selection with invisible pools that can overlap the tail, so the scatter would write
+     // some cells from several threads: map every dead slot to its own dump row, idx = dump + live*(idx - dump)
+     // a picked pool is live when visible: a visible score is a rectified sum >= 0, an invisible one is -inf
+-    ggml_tensor * top_score = ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, score, 1, n_pool, n_tokens), top_k); // [1, n_top_pool, n_tokens]
++    ggml_tensor * top_score = top_score_pre ? top_score_pre : ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, score, 1, n_pool, n_tokens), top_k); // [1, n_top_pool, n_tokens]
+     ggml_tensor * live_pool = ggml_clamp(ctx0, ggml_scale_bias(ctx0, top_score, 1.0f, 1.0f), 0.0f, 1.0f);
+     live_pool = ggml_reshape_2d(ctx0, ggml_repeat_4d(ctx0, live_pool, kpool, n_top_pool, n_tokens, 1), kpool*n_top_pool, n_tokens);
+     // a tail cell is live unless it is the n_kv sentinel
+@@ -713,6 +830,32 @@
+ 
+     // the selection replaces the kq_mask: split it into the streams of the K view
+     const int64_t n_stream      = k->ne[3];
++    if (inp_kpool->blk_ids) {
++        GGML_ASSERT(n_stream == 1 && !(v->nb[1] > v->nb[2]));
++        ggml_tensor * q_c = ggml_is_contiguous(q) ? q : ggml_cont(ctx0, q);
++        q_c = ggml_reshape_3d(ctx0, q_c, q_c->ne[0], q_c->ne[1], n_tokens);
++        ggml_tensor * k3  = ggml_view_3d(ctx0, k, k->ne[0], k->ne[1], k->ne[2], k->nb[1], k->nb[2], 0);
++        ggml_tensor * v3  = ggml_view_3d(ctx0, v, v->ne[0], v->ne[1], v->ne[2], v->nb[1], v->nb[2], 0);
++        ggml_tensor * out = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, v->ne[0], q_c->ne[1], n_tokens);
++        const float   fparams[3] = { kq_scale, 0.0f, 0.0f };
++        const int32_t prec       = GGML_PREC_F32;
++        const int32_t ratio_i32  = 4;
++        memcpy((char *) out->op_params + 0*sizeof(int32_t), fparams, sizeof(fparams));
++        memcpy((char *) out->op_params + 3*sizeof(int32_t), &prec, sizeof(prec));
++        memcpy((char *) out->op_params + 6*sizeof(int32_t), &ratio_i32, sizeof(ratio_i32));
++        out->op     = GGML_OP_FLASH_ATTN_EXT;
++        out->src[0] = q_c;
++        out->src[1] = k3;
++        out->src[2] = v3;
++        out->src[3] = sel;
++        out->src[5] = inp_kpool->blk_ids;
++        cb(out, "kqv_qsa_blk", il);
++        ggml_tensor * cur = ggml_reshape_2d(ctx0, out, v->ne[0]*q_c->ne[1], n_tokens);
++        if (inp->self_v_rot[il]) {
++            cur = llama_mul_mat_hadamard(ctx0, cur, inp->self_v_rot[il]);
++        }
++        return cur;
++    }
+     ggml_tensor * kv_rows       = inp_kpool->kv_rows;
+     ggml_tensor * kv_union_rows = inp_kpool->kv_union_rows;
+     int64_t       n_kv_max      = inp_kpool->n_kv_max();
