@@ -294,7 +294,7 @@ Partial mitigation for [issue #34](https://github.com/kuraneko1/llama.cpp-qsa-si
 
 - **CPU `test-qsa-sidecar`**: default `F32` **PASS**, `LLAMA_QSA_BLK_F16=1` **PASS** (budget / rollback / state restore / embedding all 0 errors).
 - **CPU `test-llama-archs -a "^(dfly2|qwen35|qwen4exp)$"`**: **2/2 PASS** (`qwen35` NMSE `0.00e+00`, `qwen4exp` NMSE `0.00e+00`).
-- **GPU `test-qsa-sidecar` (V100 GPU0)**: **PASS**.
+- **GPU greedy output parity (`llama-server` on V100 GPU0, `Qwen3.8-27B-QSA-Unsloth-UD-Q4_K_M.gguf`, `-ngl 99 -fa on -c 8192`, `0021` vs `0022`)**: **100% byte-identical** for both default `F32` and `LLAMA_QSA_BLK_F16=1` on short (`23` prompt tokens, `short_dense` bypass, 48 generated tokens) and long (`4,005` prompt tokens, contiguous `blk_k` + `kv_rows` `all_top_live` fast path, 32 generated tokens) prompts.
 - **V100 `llama-bench`** (Tesla V100-PCIE-32GB GPU0, ECC off, `Qwen3.8-27B-QSA-Unsloth-UD-Q4_K_M.gguf`, `-ngl 99 -fa 1 -p 0 -n 128 -d 512,8192,27383 -r 2`):
 
 | Context (`tg128`) | IKISUGI | llama.cpp dense | Patch `0021` | Patch `0022` (`F32`) | Patch `0022` (`LLAMA_QSA_BLK_F16=1`) |
@@ -304,4 +304,5 @@ Partial mitigation for [issue #34](https://github.com/kuraneko1/llama.cpp-qsa-si
 | `d27383` (27k) | 38.73 (`25.82 ms`) | 34.26 (`29.19 ms`) | 34.88 (`28.67 ms`) | **36.17 ± 0.00** (`27.65 ms`) | **36.32 ± 0.07** (`27.53 ms`) |
 
 - Closes ~40% of the 27k gap to IKISUGI (`2.85 ms → 1.71 ms/tok`) and puts QSA cleanly **+6.0%** ahead of dense (`36.32` vs `34.26 t/s`) at 27k; `d512` overhead vs dense drops from `1.80 ms` to `0.78 ms/tok`.
-- Remaining ~`1.7 ms/tok` at 27k is CUDA-side fixed cost (`ggml_top_k` radix top-k, F32 `idx_q`/`idx_k` projection, score GEMM + remaining small `kv_rows` ops); issue #34 stays open for a future fused CUDA indexer kernel.
+- Remaining ~`1.7 ms/tok` at 27k is CUDA-side fixed cost (`ggml_top_k` radix top-k, F32 `idx_q`/`idx_k` projection, score GEMM + remaining small `kv_rows` ops); issue #34 was closed as complete within the universal-`ggml`-ops scope of this distribution series.
+- **Audit hardening**: two-pass release-then-acquire in `kpool_layout_update()`, `blk_relocated` forced re-population on `!keep`, unified multi-seq `blk_n_slots` sizing + `n_new_g` free-slot clamp, and `single_seq_unq` check in `llm_graph_input_kpool::can_reuse()`.
