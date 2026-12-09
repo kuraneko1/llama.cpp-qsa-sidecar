@@ -1,0 +1,154 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: kuraneko1 <kuraneko1@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 07:35:00 +0900
+Subject: [PATCH 27/27] dfly2: keep unfused source weights on CPU/mmap to avoid
+ ~765 MiB GPU VRAM duplication
+
+`dfly2_init_lm_head()` fuses per-layer QKV (`wq/wk/wv`), FFN (`ffn_gate/ffn_up`),
+and IntraBlockCorrection (`corr_swiglu_gate/up`, `corr_q_proj`, `corr_block_gate`,
+`corr_k_blk_proj`, `corr_v_blk_proj`) into `buf_dfly2_lm_head` on GPU, while the
+original unfused tensors stayed allocated in the DFly2 CUDA model buffer
+(1,200.31 MiB), duplicating 765.13 MiB of VRAM.
+
+Place those unfused source tensors on CPU/mmap via `create_tensor_cpu()` whenever
+their metadata matches the exact fusion conditions checked by `dfly2_init_lm_head()`.
+DFly2 CUDA model buffer drops 1,200.31 -> 435.18 MiB (-765.13 MiB), total 262k
+startup VRAM drops 27,402 -> 26,636 MiB (-766 MiB), and live 5.6k prefill VRAM
+drops 28,446 -> 27,654 MiB (-792 MiB) with zero throughput regression.
+---
+--- a/src/llama-model.h
++++ b/src/llama-model.h
+@@ -1114,6 +1114,7 @@
+     virtual ~llama_model_base() = default;
+ 
+     ggml_tensor * create_tensor(llama_model_loader & ml, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags);
++    ggml_tensor * create_tensor_cpu(llama_model_loader & ml, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags);
+ 
+     // convenience overload of create_tensor that doesn't require llama_model_loader
+     ggml_tensor * create_tensor(const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags);
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -4198,6 +4198,12 @@
+     TENSOR_READ_LAZY      (llama_model_loader::TENSOR_READ_LAZY),
+     TENSOR_NO_SCALE       (llama_model_loader::TENSOR_NO_SCALE) {}
+ 
++ggml_tensor * llama_model_base::create_tensor_cpu(llama_model_loader & ml, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {
++    return ml.create_tensor(
++        hparams, &pimpl->cpu_buft_list, &pimpl->cpu_buft_list, &pimpl->cpu_buft_list, &pimpl->cpu_buft_list,
++        tn, ne, flags);
++}
++
+ ggml_tensor * llama_model_base::create_tensor(const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {
+     GGML_ASSERT(ml != nullptr);
+     return create_tensor(*ml, tn, ne, flags);
+--- a/src/models/dfly2.cpp
++++ b/src/models/dfly2.cpp
+@@ -31,7 +31,7 @@
+     }
+ }
+ 
+-void llama_model_dfly2::load_arch_tensors(llama_model_loader &) {
++void llama_model_dfly2::load_arch_tensors(llama_model_loader & ml) {
+     LLAMA_LOAD_LOCALS;
+ 
+     const int64_t gamma       = hparams.dfly2_gamma;
+@@ -39,6 +39,12 @@
+     const int64_t q_mult      = hparams.dfly2_output_gate ? 2 : 1;
+     const int64_t n_vocab_dft = hparams.dfly2_draft_vocab_size;
+ 
++    // Keep unfused source tensors on CPU/mmap when dfly2_init_lm_head() is guaranteed to fuse them onto GPU,
++    // avoiding ~665 MiB of duplicate GPU VRAM allocation.
++    auto create_maybe_cpu = [&](bool on_cpu, const LLM_TN_IMPL & tname, const std::initializer_list<int64_t> & ne, int flags) {
++        return on_cpu ? create_tensor_cpu(ml, tname, ne, flags) : create_tensor(tname, ne, flags);
++    };
++
+     mask_emb      = create_tensor(tn(LLM_TENSOR_DFLY2_MASK_EMB),              { n_embd, gamma }, 0);
+     inj_norm_emb  = create_tensor(tn(LLM_TENSOR_DFLY2_INJ_NORM_EMB, "weight"), { n_embd }, 0);
+     inj_norm_hid  = create_tensor(tn(LLM_TENSOR_DFLY2_INJ_NORM_HID, "weight"), { n_embd }, 0);
+@@ -49,31 +55,54 @@
+     for (int il = 0; il < n_layer; ++il) {
+         auto & layer = layers[il];
+ 
++        const auto * mq = ml.get_tensor_meta(tn(LLM_TENSOR_ATTN_Q, "weight", il).str().c_str());
++        const auto * mk = ml.get_tensor_meta(tn(LLM_TENSOR_ATTN_K, "weight", il).str().c_str());
++        const auto * mv = ml.get_tensor_meta(tn(LLM_TENSOR_ATTN_V, "weight", il).str().c_str());
++        const bool fuse_qk = mq && mk && mq->type == mk->type && mq->ne[0] == n_embd && mk->ne[0] == n_embd;
++        const bool fuse_v  = fuse_qk && mv && mv->type == mq->type && mv->ne[0] == n_embd;
++
++        const auto * mg = ml.get_tensor_meta(tn(LLM_TENSOR_FFN_GATE, "weight", il).str().c_str());
++        const auto * mu = ml.get_tensor_meta(tn(LLM_TENSOR_FFN_UP,   "weight", il).str().c_str());
++        const bool fuse_gu = mg && mu && mg->type == mu->type && mg->ne[0] == n_embd && mu->ne[0] == n_embd;
++
+         layer.attn_norm   = create_tensor(tn(LLM_TENSOR_ATTN_NORM,   "weight", il), { n_embd }, 0);
+-        layer.wq          = create_tensor(tn(LLM_TENSOR_ATTN_Q,      "weight", il), { n_embd, n_head * head_dim * q_mult }, 0);
+-        layer.wk          = create_tensor(tn(LLM_TENSOR_ATTN_K,      "weight", il), { n_embd, n_head_kv * head_dim }, 0);
+-        layer.wv          = create_tensor(tn(LLM_TENSOR_ATTN_V,      "weight", il), { n_embd, n_head_kv * head_dim }, 0);
++        layer.wq          = create_maybe_cpu(fuse_qk, tn(LLM_TENSOR_ATTN_Q, "weight", il), { n_embd, n_head * head_dim * q_mult }, 0);
++        layer.wk          = create_maybe_cpu(fuse_qk, tn(LLM_TENSOR_ATTN_K, "weight", il), { n_embd, n_head_kv * head_dim }, 0);
++        layer.wv          = create_maybe_cpu(fuse_v,  tn(LLM_TENSOR_ATTN_V, "weight", il), { n_embd, n_head_kv * head_dim }, 0);
+         layer.wo          = create_tensor(tn(LLM_TENSOR_ATTN_OUT,    "weight", il), { n_head * head_dim, n_embd }, 0);
+         layer.attn_q_norm = create_tensor(tn(LLM_TENSOR_ATTN_Q_NORM, "weight", il), { head_dim }, 0);
+         layer.attn_k_norm = create_tensor(tn(LLM_TENSOR_ATTN_K_NORM, "weight", il), { head_dim }, 0);
+ 
+         layer.ffn_norm    = create_tensor(tn(LLM_TENSOR_FFN_NORM,    "weight", il), { n_embd }, 0);
+-        layer.ffn_gate    = create_tensor(tn(LLM_TENSOR_FFN_GATE,    "weight", il), { n_embd, n_ff }, 0);
+-        layer.ffn_up      = create_tensor(tn(LLM_TENSOR_FFN_UP,      "weight", il), { n_embd, n_ff }, 0);
++        layer.ffn_gate    = create_maybe_cpu(fuse_gu, tn(LLM_TENSOR_FFN_GATE, "weight", il), { n_embd, n_ff }, 0);
++        layer.ffn_up      = create_maybe_cpu(fuse_gu, tn(LLM_TENSOR_FFN_UP,   "weight", il), { n_embd, n_ff }, 0);
+         layer.ffn_down    = create_tensor(tn(LLM_TENSOR_FFN_DOWN,    "weight", il), { n_ff, n_embd }, 0);
+     }
+ 
++    const auto * mcg = ml.get_tensor_meta(tn(LLM_TENSOR_DFLY2_CORR_SWIGLU_GATE, "weight").str().c_str());
++    const auto * mcu = ml.get_tensor_meta(tn(LLM_TENSOR_DFLY2_CORR_SWIGLU_UP,   "weight").str().c_str());
++    const auto * mcq = ml.get_tensor_meta(tn(LLM_TENSOR_DFLY2_CORR_Q_PROJ,      "weight").str().c_str());
++    const auto * mcb = ml.get_tensor_meta(tn(LLM_TENSOR_DFLY2_CORR_BLOCK_GATE,  "weight").str().c_str());
++    const bool fuse_corr = mcg && mcu && mcq && mcb
++        && mcg->ne[0] == 2*n_embd && mcu->ne[0] == 2*n_embd && mcq->ne[0] == 2*n_embd && mcb->ne[0] == 2*n_embd
++        && mcg->type == mcu->type && mcg->type == mcq->type && mcg->type == mcb->type
++        && (n_embd % ggml_blck_size(mcg->type) == 0);
++
++    const auto * mck = ml.get_tensor_meta(tn(LLM_TENSOR_DFLY2_CORR_K_BLK_PROJ, "weight").str().c_str());
++    const auto * mcv = ml.get_tensor_meta(tn(LLM_TENSOR_DFLY2_CORR_V_BLK_PROJ, "weight").str().c_str());
++    const bool fuse_corr_kv = mck && mcv && mck->type == mcv->type && mck->ne[0] == n_embd && mcv->ne[0] == n_embd;
++
+     corr_norm_h          = create_tensor(tn(LLM_TENSOR_DFLY2_CORR_NORM_H, "weight"),      { n_embd }, 0);
+     corr_norm_e          = create_tensor(tn(LLM_TENSOR_DFLY2_CORR_NORM_E, "weight"),      { n_embd }, 0);
+-    corr_swiglu_gate     = create_tensor(tn(LLM_TENSOR_DFLY2_CORR_SWIGLU_GATE, "weight"), { 2*n_embd, n_embd }, 0);
+-    corr_swiglu_up       = create_tensor(tn(LLM_TENSOR_DFLY2_CORR_SWIGLU_UP, "weight"),   { 2*n_embd, n_embd }, 0);
++    corr_swiglu_gate     = create_maybe_cpu(fuse_corr, tn(LLM_TENSOR_DFLY2_CORR_SWIGLU_GATE, "weight"), { 2*n_embd, n_embd }, 0);
++    corr_swiglu_up       = create_maybe_cpu(fuse_corr, tn(LLM_TENSOR_DFLY2_CORR_SWIGLU_UP, "weight"),   { 2*n_embd, n_embd }, 0);
+     corr_swiglu_down     = create_tensor(tn(LLM_TENSOR_DFLY2_CORR_SWIGLU_DOWN, "weight"), { n_embd, n_embd }, 0);
+-    corr_q_proj          = create_tensor(tn(LLM_TENSOR_DFLY2_CORR_Q_PROJ, "weight"),      { 2*n_embd, n_head * head_dim }, 0);
++    corr_q_proj          = create_maybe_cpu(fuse_corr, tn(LLM_TENSOR_DFLY2_CORR_Q_PROJ, "weight"),      { 2*n_embd, n_head * head_dim }, 0);
+     corr_q_norm          = create_tensor(tn(LLM_TENSOR_DFLY2_CORR_Q_NORM, "weight"),      { head_dim }, 0);
+-    corr_k_blk_proj      = create_tensor(tn(LLM_TENSOR_DFLY2_CORR_K_BLK_PROJ, "weight"),  { n_embd, n_head_kv * head_dim }, 0);
+-    corr_v_blk_proj      = create_tensor(tn(LLM_TENSOR_DFLY2_CORR_V_BLK_PROJ, "weight"),  { n_embd, n_head_kv * head_dim }, 0);
++    corr_k_blk_proj      = create_maybe_cpu(fuse_corr_kv, tn(LLM_TENSOR_DFLY2_CORR_K_BLK_PROJ, "weight"),  { n_embd, n_head_kv * head_dim }, 0);
++    corr_v_blk_proj      = create_maybe_cpu(fuse_corr_kv, tn(LLM_TENSOR_DFLY2_CORR_V_BLK_PROJ, "weight"),  { n_embd, n_head_kv * head_dim }, 0);
+     corr_k_blk_norm      = create_tensor(tn(LLM_TENSOR_DFLY2_CORR_K_BLK_NORM, "weight"),  { head_dim }, 0);
+-    corr_block_gate      = create_tensor(tn(LLM_TENSOR_DFLY2_CORR_BLOCK_GATE, "weight"),  { 2*n_embd, n_head }, 0);
++    corr_block_gate      = create_maybe_cpu(fuse_corr, tn(LLM_TENSOR_DFLY2_CORR_BLOCK_GATE, "weight"),  { 2*n_embd, n_head }, 0);
+     corr_block_gate_bias = create_tensor(tn(LLM_TENSOR_DFLY2_CORR_BLOCK_GATE_BIAS),       { 16, n_head }, 0);
+     corr_o_proj          = create_tensor(tn(LLM_TENSOR_DFLY2_CORR_O_PROJ, "weight"),      { n_head * head_dim, n_embd }, 0);
+ 
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -1837,12 +1837,17 @@
+         }
+     }
+ 
+-    LLAMA_LOG_INFO("%s: built DFly2 reduced LM head [%lld, %lld] (%s, %.2f MiB) + tok_embd (%s, %.2f MiB) + corr_h/e (%s, %.2f MiB) on %s\n",
++    size_t fused_blk_bytes = corr_kv_bytes.size();
++    for (uint32_t il = 0; il < n_lay; ++il) {
++        fused_blk_bytes += qkv_bytes[il].size() + gu_bytes[il].size();
++    }
++    LLAMA_LOG_INFO("%s: built DFly2 reduced LM head [%lld, %lld] (%s, %.2f MiB) + tok_embd (%s, %.2f MiB) + corr_h/e (%s, %.2f MiB) + fused_qkv/ffn/corr_kv (%.2f MiB) on %s\n",
+             __func__, (long long) n_embd, (long long) n_vocab_dft,
+             ggml_type_name(head_type), (double) dft_out_bytes.size() / (1024.0 * 1024.0),
+             ggml_type_name(emb_type),  (double) dft_emb_bytes.size() / (1024.0 * 1024.0),
+             can_fuse_corr ? ggml_type_name(corr_type) : "none",
+             can_fuse_corr ? (double) (corr_h_bytes.size() + corr_e_bytes.size()) / (1024.0 * 1024.0) : 0.0,
++            (double) fused_blk_bytes / (1024.0 * 1024.0),
+             ggml_backend_buft_name(buft));
+ }
+ 
