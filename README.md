@@ -1,6 +1,6 @@
 # llama.cpp-qsa-sidecar
 
-> **Research Preview** — Clean patch series (`0001`–`0023`) on upstream [`ggml-org/llama.cpp` `b13004` (`a105b1924`)](https://github.com/ggml-org/llama.cpp/commit/a105b1924) adding **Qwen Sparse Attention (QSA)** ([arXiv:2608.30320](https://arxiv.org/abs/2608.30320)) and **DFly2** ([arXiv:2611.34776](https://arxiv.org/abs/2611.34776)) sidecar speculative decoding using **strictly universal `ggml` ops** (zero GPU-specific CUDA kernels).
+> **Research Preview** — Clean patch series (`0001`–`0026`) on upstream [`ggml-org/llama.cpp` `b13004` (`a105b1924`)](https://github.com/ggml-org/llama.cpp/commit/a105b1924) adding **Qwen Sparse Attention (QSA)** ([arXiv:2608.30320](https://arxiv.org/abs/2608.30320)) and **DFly2** ([arXiv:2611.34776](https://arxiv.org/abs/2611.34776)) sidecar speculative decoding (`0001`–`0023` use strictly universal `ggml` ops; `0024`–`0026` add optional CUDA prefill kernels with automatic universal fallback on all other backends).
 > **Honest status:** On a single V100 32GB, DFly2 delivers **1.46×–1.52×** over QSA baseline (`57.49 t/s` 8k avg, `48.60 t/s` 27.4k), and **DMTP** (DFly2 + MTP hybrid, [arXiv:2611.37561](https://arxiv.org/abs/2611.37561)) reaches **1.53×** (`57.96 t/s` 8k avg), while Qwen3.8's built-in **MTP** (`blk.64`, the 65th GGUF block / built-in 1L Multi-Token Prediction head) remains faster today (**1.68×–1.76×**, zero extra weights). Patch `0021` makes multi-token verify attend to every QSA-selected cell (lossless union): in a same-GPU A/B it gains `+2–4%` at 8k but costs DFly2 `n_max=3` `-8%` at 27.4k ([details](#patch-0021-ab-v100-gpu1-0020--0021)).
 > **Why this repo exists:** It independently verifies that the DFly2 paper's **zero draft KV cache**, **zero draft prefill**, and **target KV + QSA Top-K sharing** work end-to-end in `llama.cpp` on Qwen3.8-27B (`qwen35` architecture: 48 Gated DeltaNet recurrent layers + 16 QSA full-attention layers), providing a clean research baseline.
 
@@ -9,7 +9,7 @@
 - **Checkpoints:** DFly2 BF16 Step 3100 [`higa2515/Qwen3.8-27B-QSA-DFly2`](https://huggingface.co/higa2515/Qwen3.8-27B-QSA-DFly2) · Merged QSA BF16 [`higa2515/Qwen3.8-27B-QSA-BF16`](https://huggingface.co/higa2515/Qwen3.8-27B-QSA-BF16) · Merged QSA GGUF [`higa2515/Qwen3.8-27B-QSA-GGUF`](https://huggingface.co/higa2515/Qwen3.8-27B-QSA-GGUF)
 - **Upstream base & training code:** [`Qwen/Qwen3.8-27B`](https://huggingface.co/Qwen/Qwen3.8-27B) (Apache-2.0) · QSA indexer training [`kuraneko1/qsa-indexer-forge`](https://github.com/kuraneko1/qsa-indexer-forge) · DFly2 drafter training [`kuraneko1/qsa-dfly2`](https://github.com/kuraneko1/qsa-dfly2)
 
-## Patch Series (`0001`–`0023`, [`b13004` / `a105b1924`](https://github.com/ggml-org/llama.cpp/commit/a105b1924))
+## Patch Series (`0001`–`0026`, [`b13004` / `a105b1924`](https://github.com/ggml-org/llama.cpp/commit/a105b1924))
 
 | Patch | Summary |
 |---|---|
@@ -25,6 +25,9 @@
 | `0021` | Review fixes for [issues #21–#33](https://github.com/kuraneko1/llama.cpp-qsa-sidecar/issues?q=is%3Aissue): lossless `T=2..8` verify union (`T × n_sel` cells, `LLAMA_QSA_UNION_APPROX=1` opt-out), DFly2 transposed-V stride, seq/pos-validated DFly2 QSA row lookup & newest-2048-cell dense fallback, fused top-k mask & per-batch-shape `kv_rows` probes, CPU_REPACK-safe DFly2 weight reads, DMTP/MTP state in prompt cache / checkpoints / slot copies, effective-sampler-chain backend greedy, drafter/target validation |
 | `0022` | Partial mitigation for [#34](https://github.com/kuraneko1/llama.cpp-qsa-sidecar/issues/34) (`src/` only, universal `ggml` ops): short-context bypass (`n_kv <= indexer_top_k` falls through to dense FA while keeping pooled cache updated), contiguous per-layer pooled-key cache (`blk_k`, skips `gather_pooled` when contiguous; opt-in `LLAMA_QSA_BLK_F16=1`), and `kv_rows` `all_top_live` fast path + 16-layer shared scratch tensors |
 | `0023` | Compact QSA indexer cache (`-82.6%` indexer VRAM at 262k, `4,608 → 800.5 MiB`): drops unused 2nd pooled column from `mem_idx` (`indexer_kpool_row = 1`, skipping `pzero`/`ggml_concat`), stores `mem_idx` in `-ctk` precision (`Q8_0`/`F16`/`BF16`, opt-out `LLAMA_QSA_IDX_F32=1`), and defaults `blk_k` to `F16` (opt-out `LLAMA_QSA_BLK_F32=1`) so 262k QSA + DFly2 + DMTP fits on a single 32 GB GPU |
+| `0024` | Volta SM70 sparse MMA F16 FlashAttention prefill (`192k` PP `416.69 → 726.02 t/s`, `+74.2%`, 7/7 256k Needle PASS) |
+| `0025` | `ncols1=4, ncols2=8` sparse MMA prefill, OOM-safe 64 MiB coalesced VMM growth, prefill `output_qsa_sel` skip (`n_outputs == 0`), and `LLAMA_QSA_INDEXER_FP32=0` opt-out (`256k` PP `705.97 → 755.60 t/s`, `+7.0%`) |
+| `0026` | Direct block-ID QSA sparse attention (`qsa-attn.cu`, `dp4a` default ON) + chunked GPU-computed `pool_mask` (`<= 64 MiB` chunks): eliminates `[n_kv, n_tokens]` dense mask scatter/scan and 256 MB/ubatch PCIe `pool_mask` upload, cutting 262k `graph_reserve` compute buffer **`2,013.6 → 306.6 MiB` (`-84.8%`)**, 256k VRAM **`32,124 → 28,928 MiB` (`-3.1 GiB`)**, and `32k → 256k` PP decay from `-14.2%` to **`-10.7%`** (`192k`: `794.42 t/s`, `256k`: `771.53 t/s`) |
 
 ## Apply & Build
 
@@ -38,7 +41,7 @@ cmake -B build -DGGML_CUDA=ON -DGGML_CUDA_FA_ALL_QUANTS=ON
 cmake --build build --target llama-server llama-cli llama-bench llama-quantize test-qsa-sidecar -j
 ```
 
-*(Any `llama.cpp` backend—CUDA, Vulkan, Metal, ROCm, CPU—builds cleanly because no backend-specific kernels are added.)*
+*(Any `llama.cpp` backend—CUDA, Vulkan, Metal, ROCm, CPU—builds cleanly; CUDA-only prefill kernels in `0024`–`0026` are gated behind `GGML_CUDA` and fall back automatically to universal `ggml` ops on non-CUDA backends.)*
 
 > **Files created inside the patched `llama.cpp` tree after `git am`:**
 > `docs/qsa-sidecar.md` (in-tree architecture, format, and C API reference), `convert_qsa_indexer_to_gguf.py` (`--outtype {f32,f16,q8_0}`), `convert_dfly2_to_gguf.py`, and `scripts/qsa-strip-indexer.py` live inside the patched `llama.cpp` directory (not in this patch-only repository).
@@ -85,6 +88,10 @@ LLAMA_DFLY2_DMTP=1 ./build/bin/llama-server -m Qwen3.8-27B-Q4_K_M.gguf \
 | `LLAMA_SPEC_ADAPTIVE_MTP` | `0` | Opt-in online adaptive draft length for standalone built-in MTP |
 | `LLAMA_DFLY2_DMTP` | `0` | Opt-in **DMTP** (DFly2 + MTP hybrid): built-in `blk.64` MTP predicts slot 1, DFly2 predicts slots `2..N` (Patches `0017`–`0020`) |
 | `LLAMA_DFLY2_HEAD_Q4K` | `0` | Opt-in load-time `Q4_K` requantization of the 48k DFly2 LM head (`1` to enable; `+~50s` startup, target verify stays lossless) |
+| `LLAMA_QSA_DIRECT_BLK` | `1` | Direct block-ID CUDA sparse attention (`qsa-attn.cu`) for single-seq 4-aligned prefill (`n_tokens > 8`, `0` to disable) |
+| `LLAMA_QSA_DIRECT_BLK_MIN_KV` | `0` | Minimum `n_kv` threshold before switching prefill from sparse MMA to `qsa-attn.cu` |
+| `GGML_CUDA_QSA_DP4A` | `1` | Enable `dp4a` Q8_0 K/V kernel in `qsa-attn.cu` (`0` to use FP32 dequant fallback) |
+| `LLAMA_QSA_INDEXER_FP32` | `1` | Keep cuBLAS FP32 indexer matmul accumulation (`0` to opt into `ggml_lightning_indexer` F16 staging) |
 
 ## Speculative Drafter Comparison
 
@@ -130,6 +137,33 @@ Same GPU, same session, configurations interleaved, one run each: Z170 GPU1 (`Te
 - Needle `AURORA-9421` PASS in every long run; QSA-baseline output identical between builds.
 
 Single-token QSA vs dense: `34.52` vs `33.04 t/s` (`+4.5%`) at 32k, `33.56` vs `27.36 t/s` (`+22.7%`) at 64k, `9/9 (100%)` needle recall across 32k/64k/120k. Full verification logs, quantization/QSA ablations, and DFly2 Logit Lens diagnostics live in [`VERIFICATION.md`](VERIFICATION.md).
+
+### 262k Context Prefill & VRAM Breakdown (V100 32GB GPU 0, Patches `0024` → `0026`)
+
+Single `Tesla V100-PCIE-32GB` (ECC off, usable `32,495 MiB`), `base-exact.gguf` + `qsa-indexer-v2-f16.gguf` + `dfly2-p6c-Q4_K_M.gguf`, `-c 262144 -b 2048 -ub 1024 -ctk q8_0 -ctv q8_0 -fa on -ngl 99 -ngld 99 -np 1 --spec-draft-n-max 6`, `thinking=low`:
+
+#### 262k VRAM Breakdown (`0025` → `0026`)
+
+| Component | Patch `0025` | Patch `0026` | Delta / Notes |
+|---|---:|---:|---|
+| Base model weights (`Q4_K_M`, CUDA0) | 14,774.5 MiB | 14,774.5 MiB | 64L trunk (`682.0 MiB` CPU-mapped) |
+| Attention KV cache (`262,144`, `q8_0` K+V) | 8,704.0 MiB | 8,704.0 MiB | 16 QSA full-attention layers |
+| Recurrent state (`RS`, 48 DeltaNet layers) | 173.4 MiB | 173.4 MiB | Constant w.r.t. context |
+| QSA indexer cache (`mem_idx` `q8_0` + `blk_k` `f16`) | 800.5 MiB | 800.5 MiB | `544.0` + `256.5 MiB` (`-82.6%` vs `0022`) |
+| DFly2 drafter (`Q4_K_M` weights + compute) | ~1,228 MiB | ~1,228 MiB | `0 MiB` draft KV (`28.1 MiB` compute) |
+| **Target CUDA0 compute buffer (`graph_reserve`)** | **2,013.6 MiB** | **306.6 MiB** | **`-1,707.0 MiB` (`-84.8%`)** via 64 MiB chunked GPU `pool_mask` & direct block-ID attention |
+| **Host pinned compute buffer (`CUDA_Host`)** | **340.1 MiB** | **83.6 MiB** | **`-256.5 MiB` (`-75.4%`)** (no CPU `pool_mask` fill/upload) |
+| **Live total VRAM @ 256k (`nvidia-smi`)** | **32,124 MiB** | **28,928 MiB** | **`-3,196 MiB` (`3,567 MiB` free)** |
+
+#### 262k Sweep (`llama-server`, QSA + DFly2 `Q4_K_M`)
+
+| Context (PromptN) | `0024` PP | `0025` PP | `0026` PP | `0026` TG | `0026` VRAM (Used / Free) | Needle |
+|---|---:|---:|---:|---:|---:|:---:|
+| 32k (`32,791`) | 843.70 t/s | 880.28 t/s | 863.94 t/s | 62.39 t/s | 28,874 / 3,621 MiB | PASS (`ALTAIR-2651`) |
+| 64k (`65,714`) | 812.72 t/s | 856.96 t/s | 846.46 t/s | 53.17 t/s | 28,908 / 3,587 MiB | PASS (`DENEB-7193`) |
+| 192k (`196,439`) | 726.02 t/s | 759.15 t/s | **794.42 t/s** | 47.72 t/s | 28,914 / 3,581 MiB | PASS (`SIRIUS-8065`) |
+| 256k (`255,832`) | 705.97 t/s | 755.60 t/s | **771.53 t/s** | 49.84 t/s | **28,928 / 3,567 MiB** | PASS (`POLARIS-3947`) |
+| **32k → 256k Decay** | `-16.3%` | `-14.2%` | **`-10.7%`** | — | Flat (`+54 MiB` across 224k) | **4/4 PASS** |
 
 ![DFly2 vs MTP benchmarks](assets/dfly2-benchmarks.png)
 

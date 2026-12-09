@@ -1,6 +1,6 @@
-# Verification (2026-12-09, Patches `0001`–`0023`)
+# Verification (2026-12-10, Patches `0001`–`0026`)
 
-Upstream base: [`ggml-org/llama.cpp` `b13004` (`a105b1924`)](https://github.com/ggml-org/llama.cpp/commit/a105b1924) (strictly universal `ggml` ops, zero GPU-specific CUDA kernels). Applying `patches/0001-*.patch` through `patches/0023-*.patch` via `git am` also creates `docs/qsa-sidecar.md`, `convert_qsa_indexer_to_gguf.py` (`--outtype {f32,f16,q8_0}`), `convert_dfly2_to_gguf.py`, and `scripts/qsa-strip-indexer.py` inside the patched `llama.cpp` tree.
+Upstream base: [`ggml-org/llama.cpp` `b13004` (`a105b1924`)](https://github.com/ggml-org/llama.cpp/commit/a105b1924) (strictly universal `ggml` ops, zero GPU-specific CUDA kernels). Applying `patches/0001-*.patch` through `patches/0026-*.patch` via `git am` also creates `docs/qsa-sidecar.md`, `convert_qsa_indexer_to_gguf.py` (`--outtype {f32,f16,q8_0}`), `convert_dfly2_to_gguf.py`, and `scripts/qsa-strip-indexer.py` inside the patched `llama.cpp` tree.
 
 Models used:
 
@@ -340,3 +340,33 @@ Tesla PG500-216 (32 GB, ECC on, usable `32,494 MiB`), `base-exact.gguf` + `qsa-i
 | QSA + DFly2 + MTP (DMTP) | OOM | **30,908 MiB (OK)** | **Fits in 32 GB** | **1,587 MiB** |
 
 QSA indexer cache at 262k drops from **`4,608.0 MiB`** (`4,096.0 MiB` `f32` `mem_idx` + `512.0 MiB` `f32` `blk_k`) to **`800.5 MiB`** (`544.0 MiB` `q8_0` `mem_idx` + `256.5 MiB` `f16` `blk_k`, **`-82.6%`**).
+
+## Patches `0024`–`0026` — Volta Sparse MMA, Direct Block-ID `qsa-attn.cu` (`dp4a`) & Chunked GPU `pool_mask` (2026-12-10)
+
+- **Patch `0024`**: Enables Volta SM70 sparse MMA F16 FlashAttention prefill (`192k` PP `416.69 → 726.02 t/s`, `+74.2%`, 7/7 256k Needle PASS).
+- **Patch `0025`**: Upgrades sparse MMA prefill to `ncols1=4, ncols2=8`, adds OOM-safe 64 MiB coalesced VMM growth, skips `output_qsa_sel` during prefill (`n_outputs == 0`), and adds `LLAMA_QSA_INDEXER_FP32=0` opt-out (`256k` PP `705.97 → 755.60 t/s`, `+7.0%`).
+- **Patch `0026`**:
+  - Ports direct block-ID QSA sparse attention (`qsa-attn.cuh`, `qsa-attn.cu`, `qsa-attn-kernels.cuh`) with `dp4a` enabled by default (`GGML_CUDA_QSA_DP4A=0` opt-out), gated on `op_params[6] == QSA_ATTN_R` and `kv_blk_aligned` single-sequence 4-aligned contiguous blocks. Eliminates the `[n_kv, n_tokens]` dense mask scatter (`512 MiB/layer`) and full-cache sparse-index scan (`~16 GB/ubatch` at 256k).
+  - Replaces host-filled `pool_mask` (`256 MB/ubatch` CPU fill + PCIe H2D upload) with GPU-computed causal visibility in `<= 64 MiB` token chunks (`n_pool * n_idx_h * chunk * 4B <= 64 MiB`), eliminating the `1,024 MiB` unchunked indexer `score` buffer.
+  - Sets `blk_contiguous` and `kv_blk_aligned` in `llama_memory_hybrid_idx_context::init_full()` so `graph_reserve` reserves the compact chunked/direct-block workspace instead of the legacy dense-mask worst case.
+- **Tests (`0026`)**:
+  - `CUDA_VISIBLE_DEVICES=0 ./test-qsa-sidecar`: **OK** (batch `1/3/5` diff `0`, rollback `0`, state restore `0`, embedding `0`).
+  - `git apply --check patches/0026-*.patch`: **OK**.
+
+### 262k VRAM Breakdown & Full-Sweep A/B (Z170 GPU 0: Tesla V100-PCIE-32GB, ECC off, `-c 262144 -b 2048 -ub 1024 -ctk q8_0 -ctv q8_0 -fa on -np 1`)
+
+`base-exact.gguf` + `qsa-indexer-v2-f16.gguf` + `dfly2-p6c-Q4_K_M.gguf`, `--spec-draft-n-ubatch 512 --spec-draft-n-max 6 --spec-draft-n-min 1`, `thinking=low`:
+
+| Buffer / Metric | Patch `0025` | Patch `0026` | Delta |
+|---|---:|---:|---:|
+| Target `CUDA0` compute buffer (`sched_reserve`) | 2,013.60 MiB | **306.56 MiB** | **-1,707.04 MiB (-84.8%)** |
+| Target `CUDA_Host` compute buffer (`sched_reserve`) | 340.07 MiB | **83.57 MiB** | **-256.50 MiB (-75.4%)** |
+| Startup total VRAM (`nvidia-smi`, idle server) | ~30,536 MiB | **27,450 MiB** | **-3,086 MiB (5,045 MiB free)** |
+| Peak live VRAM @ 256k (`255,832 tok`) | 32,124 MiB | **28,928 MiB** | **-3,196 MiB (3,567 MiB free)** |
+
+| Target | Depth | PromptN | `0024` PP | `0025` PP | `0026` PP | `0026` TG | `0026` MeanL | `0026` VRAM (Used/Free) | `0026` Wall | Needle |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|:---:|
+| 32,768 | 75% | 32,791 | 843.70 t/s | 880.28 t/s | 863.94 t/s | 62.39 t/s | 4.90 | 28,874 / 3,621 MiB | 39.7s | PASS (`ALTAIR-2651`) |
+| 65,536 | 50% | 65,714 | 812.72 t/s | 856.96 t/s | 846.46 t/s | 53.17 t/s | 4.50 | 28,908 / 3,587 MiB | 80.1s | PASS (`DENEB-7193`) |
+| 196,608 | 67% | 196,439 | 726.02 t/s | 759.15 t/s | **794.42 t/s** | 47.72 t/s | 4.33 | 28,914 / 3,581 MiB | 251.0s | PASS (`SIRIUS-8065`) |
+| 256,000 | 50% | 255,832 | 705.97 t/s | 755.60 t/s | **771.53 t/s** | 49.84 t/s | 4.29 | **28,928 / 3,567 MiB** | 338.7s | PASS (`POLARIS-3947`) |
