@@ -1,6 +1,6 @@
-# Verification (2026-12-09, Patches `0001`–`0022`)
+# Verification (2026-12-09, Patches `0001`–`0023`)
 
-Upstream base: [`ggml-org/llama.cpp` `b13004` (`a105b1924`)](https://github.com/ggml-org/llama.cpp/commit/a105b1924) (strictly universal `ggml` ops, zero GPU-specific CUDA kernels). Applying `patches/0001-*.patch` through `patches/0022-*.patch` via `git am` also creates `docs/qsa-sidecar.md`, `convert_qsa_indexer_to_gguf.py` (`--outtype {f32,f16,q8_0}`), `convert_dfly2_to_gguf.py`, and `scripts/qsa-strip-indexer.py` inside the patched `llama.cpp` tree.
+Upstream base: [`ggml-org/llama.cpp` `b13004` (`a105b1924`)](https://github.com/ggml-org/llama.cpp/commit/a105b1924) (strictly universal `ggml` ops, zero GPU-specific CUDA kernels). Applying `patches/0001-*.patch` through `patches/0023-*.patch` via `git am` also creates `docs/qsa-sidecar.md`, `convert_qsa_indexer_to_gguf.py` (`--outtype {f32,f16,q8_0}`), `convert_dfly2_to_gguf.py`, and `scripts/qsa-strip-indexer.py` inside the patched `llama.cpp` tree.
 
 Models used:
 
@@ -318,3 +318,25 @@ Tesla V100-PCIE-32GB GPU0, `base-exact.gguf` + `qsa-indexer-v2-q8_0.gguf` + `dfl
 | DFly2 `n_max=6` | 54.94 → **55.72** (`+1.4%`) | 42.79 → **43.35** (`+1.3%`) | 64.69 → **63.85** (`-0.84 ms`) |
 | Built-in MTP `n_max=3` | 63.41 → **65.03** (`+2.6%`) | 49.83 → **50.25** (`+0.8%`) | 60.84 → **60.33** (`-0.51 ms`) |
 | DMTP `n_max=3` | 59.52 → **60.59** (`+1.8%`) | 43.12 → 43.01 (`tau 2.74`) | 63.28 → 63.44 |
+
+## Patch `0023` — Compact 1-Col Quantized Indexer Cache & Default `F16` `blk_k` (2026-12-09)
+
+- **1-column `mem_idx` (`indexer_kpool_row = 1`)**: removes the unused second pooled-key column from `mem_idx` when `blk_k` is active (`qwen35`), eliminating `pzero_shared` and `ggml_concat` across all 16 QSA layers (`-50%` `mem_idx` VRAM).
+- **Quantized `mem_idx` + default `F16` `blk_k`**: stores per-token raw indexer keys in `-ctk` precision (`Q8_0`/`F16`/`BF16`, clamping sub-8-bit types to `Q8_0`; opt-out `LLAMA_QSA_IDX_F32=1`) while keeping `F32` scoring accumulation, and defaults `blk_k` to `F16` (opt-out `LLAMA_QSA_BLK_F32=1` / `LLAMA_QSA_BLK_F16=0`).
+- **Tests**:
+  - CPU `test-qsa-sidecar`: **PASS** (budget / batch `1,3,5` / compact QSA union / rollback `0` / state restore `0` / embedding `0`).
+  - CPU `test-llama-archs -a "^(dfly2|qwen35|qwen4exp)$"`: **2/2 PASS** (`qwen35` NMSE `0.00e+00`, `qwen4exp` NMSE `0.00e+00`).
+  - GPU 1 27.4k Needle + DFly2 (`-c 40960 -ctk q8_0 -ctv q8_0`, `AURORA-9421`): `temp=0.0` (`37.74 t/s`, `tau=2.32`, `acc=91/170`, **PASS**) & `temp=0.7, top_p=0.95` (`40.38 t/s`, `tau=2.50`, `acc=96/161`, **PASS**).
+
+### 262k Context (`-c 262144 -ctk q8_0 -ctv q8_0`) VRAM Comparison (Z170 GPU1, `0022` → `0023`)
+
+Tesla PG500-216 (32 GB, ECC on, usable `32,494 MiB`), `base-exact.gguf` + `qsa-indexer-v2-q8_0.gguf` + `dfly2-p6c-Q4_K_M.gguf`, `-ngl 99 -ngld 99 -fa 1 -np 1`:
+
+| Configuration | `0022` VRAM | `0023` VRAM | Delta | Free VRAM (`0023`) |
+|---|---:|---:|---:|---:|
+| Dense FullAttn + MTP | 26,990 MiB | **26,990 MiB** | — | 5,505 MiB |
+| QSA + MTP | 31,794 MiB | **27,988 MiB** | **-3,806 MiB** | **4,507 MiB** |
+| QSA + DFly2 | 32,424 MiB | **28,618 MiB** | **-3,806 MiB** | **3,877 MiB** |
+| QSA + DFly2 + MTP (DMTP) | OOM | **30,908 MiB (OK)** | **Fits in 32 GB** | **1,587 MiB** |
+
+QSA indexer cache at 262k drops from **`4,608.0 MiB`** (`4,096.0 MiB` `f32` `mem_idx` + `512.0 MiB` `f32` `blk_k`) to **`800.5 MiB`** (`544.0 MiB` `q8_0` `mem_idx` + `256.5 MiB` `f16` `blk_k`, **`-82.6%`**).

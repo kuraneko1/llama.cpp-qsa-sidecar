@@ -1,6 +1,6 @@
 # llama.cpp-qsa-sidecar
 
-> **Research Preview** — Clean patch series (`0001`–`0022`) on upstream [`ggml-org/llama.cpp` `b13004` (`a105b1924`)](https://github.com/ggml-org/llama.cpp/commit/a105b1924) adding **Qwen Sparse Attention (QSA)** ([arXiv:2608.30320](https://arxiv.org/abs/2608.30320)) and **DFly2** ([arXiv:2611.34776](https://arxiv.org/abs/2611.34776)) sidecar speculative decoding using **strictly universal `ggml` ops** (zero GPU-specific CUDA kernels).
+> **Research Preview** — Clean patch series (`0001`–`0023`) on upstream [`ggml-org/llama.cpp` `b13004` (`a105b1924`)](https://github.com/ggml-org/llama.cpp/commit/a105b1924) adding **Qwen Sparse Attention (QSA)** ([arXiv:2608.30320](https://arxiv.org/abs/2608.30320)) and **DFly2** ([arXiv:2611.34776](https://arxiv.org/abs/2611.34776)) sidecar speculative decoding using **strictly universal `ggml` ops** (zero GPU-specific CUDA kernels).
 > **Honest status:** On a single V100 32GB, DFly2 delivers **1.46×–1.52×** over QSA baseline (`57.49 t/s` 8k avg, `48.60 t/s` 27.4k), and **DMTP** (DFly2 + MTP hybrid, [arXiv:2611.37561](https://arxiv.org/abs/2611.37561)) reaches **1.53×** (`57.96 t/s` 8k avg), while Qwen3.8's built-in **MTP** (`blk.64`, the 65th GGUF block / built-in 1L Multi-Token Prediction head) remains faster today (**1.68×–1.76×**, zero extra weights). Patch `0021` makes multi-token verify attend to every QSA-selected cell (lossless union): in a same-GPU A/B it gains `+2–4%` at 8k but costs DFly2 `n_max=3` `-8%` at 27.4k ([details](#patch-0021-ab-v100-gpu1-0020--0021)).
 > **Why this repo exists:** It independently verifies that the DFly2 paper's **zero draft KV cache**, **zero draft prefill**, and **target KV + QSA Top-K sharing** work end-to-end in `llama.cpp` on Qwen3.8-27B (`qwen35` architecture: 48 Gated DeltaNet recurrent layers + 16 QSA full-attention layers), providing a clean research baseline.
 
@@ -9,7 +9,7 @@
 - **Checkpoints:** DFly2 BF16 Step 3100 [`higa2515/Qwen3.8-27B-QSA-DFly2`](https://huggingface.co/higa2515/Qwen3.8-27B-QSA-DFly2) · Merged QSA BF16 [`higa2515/Qwen3.8-27B-QSA-BF16`](https://huggingface.co/higa2515/Qwen3.8-27B-QSA-BF16) · Merged QSA GGUF [`higa2515/Qwen3.8-27B-QSA-GGUF`](https://huggingface.co/higa2515/Qwen3.8-27B-QSA-GGUF)
 - **Upstream base & training code:** [`Qwen/Qwen3.8-27B`](https://huggingface.co/Qwen/Qwen3.8-27B) (Apache-2.0) · QSA indexer training [`kuraneko1/qsa-indexer-forge`](https://github.com/kuraneko1/qsa-indexer-forge) · DFly2 drafter training [`kuraneko1/qsa-dfly2`](https://github.com/kuraneko1/qsa-dfly2)
 
-## Patch Series (`0001`–`0022`, [`b13004` / `a105b1924`](https://github.com/ggml-org/llama.cpp/commit/a105b1924))
+## Patch Series (`0001`–`0023`, [`b13004` / `a105b1924`](https://github.com/ggml-org/llama.cpp/commit/a105b1924))
 
 | Patch | Summary |
 |---|---|
@@ -24,6 +24,7 @@
 | `0020` | `build_qsa_sel` `live_pool` partial-block tail guard, `resolve_fused_ops` `found_op` Volta multi-seq guard, `encode()` `ev_layer_inp` sync, `pure_greedy` / `has_embd` / DMTP `-fa off` / `pending_h` / `llama-bench` `cstate` guards, `LLM_ARCH_DFLY2` `test-llama-archs` skip, `convert_qsa_indexer_to_gguf.py --outtype {f32,f16,q8_0}` + BF16/F16 inputs, in-tree `docs/qsa-sidecar.md` update |
 | `0021` | Review fixes for [issues #21–#33](https://github.com/kuraneko1/llama.cpp-qsa-sidecar/issues?q=is%3Aissue): lossless `T=2..8` verify union (`T × n_sel` cells, `LLAMA_QSA_UNION_APPROX=1` opt-out), DFly2 transposed-V stride, seq/pos-validated DFly2 QSA row lookup & newest-2048-cell dense fallback, fused top-k mask & per-batch-shape `kv_rows` probes, CPU_REPACK-safe DFly2 weight reads, DMTP/MTP state in prompt cache / checkpoints / slot copies, effective-sampler-chain backend greedy, drafter/target validation |
 | `0022` | Partial mitigation for [#34](https://github.com/kuraneko1/llama.cpp-qsa-sidecar/issues/34) (`src/` only, universal `ggml` ops): short-context bypass (`n_kv <= indexer_top_k` falls through to dense FA while keeping pooled cache updated), contiguous per-layer pooled-key cache (`blk_k`, skips `gather_pooled` when contiguous; opt-in `LLAMA_QSA_BLK_F16=1`), and `kv_rows` `all_top_live` fast path + 16-layer shared scratch tensors |
+| `0023` | Compact QSA indexer cache (`-82.6%` indexer VRAM at 262k, `4,608 → 800.5 MiB`): drops unused 2nd pooled column from `mem_idx` (`indexer_kpool_row = 1`, skipping `pzero`/`ggml_concat`), stores `mem_idx` in `-ctk` precision (`Q8_0`/`F16`/`BF16`, opt-out `LLAMA_QSA_IDX_F32=1`), and defaults `blk_k` to `F16` (opt-out `LLAMA_QSA_BLK_F32=1`) so 262k QSA + DFly2 + DMTP fits on a single 32 GB GPU |
 
 ## Apply & Build
 
@@ -74,7 +75,8 @@ LLAMA_DFLY2_DMTP=1 ./build/bin/llama-server -m Qwen3.8-27B-Q4_K_M.gguf \
 |---|---|---|
 | `LLAMA_ARG_QSA_INDEXER` | *(unset)* | Path to QSA indexer sidecar GGUF (equivalent to `--qsa-indexer`; comma-separated list supported in `llama-bench`) |
 | `LLAMA_KV_ROWS_DISABLE` | `0` | Set to `1` (non-zero) to disable single-token `ggml_flash_attn_ext_rows` (`kv_rows`) and fall back to full-mask attention (`0` keeps `kv_rows` enabled) |
-| `LLAMA_QSA_BLK_F16` | `0` | Set to `1` to store the contiguous QSA pooled-key cache (`blk_k`) as `F16` instead of `F32` (halves pooled-key read bandwidth; default `0` keeps `F32`) |
+| `LLAMA_QSA_BLK_F32` | `0` | Set to `1` (or `LLAMA_QSA_BLK_F16=0`) to force the contiguous QSA pooled-key cache (`blk_k`) back to `F32` instead of default `F16` |
+| `LLAMA_QSA_IDX_F32` | `0` | Set to `1` to force the per-token QSA indexer key cache (`mem_idx`) back to `F32` instead of following `-ctk` (`Q8_0`/`F16`/`BF16`) |
 | `LLAMA_QSA_UNION_VERIFY` | `1` | Static Top-K union gather for single-sequence QSA verify `T=2..8` (`0` to fall back to full-context mask) |
 | `LLAMA_QSA_UNION_K` | `0 (auto)` | Union cell capacity, padded to 256. Default (exact) mode uses at least `T × n_sel` cells (`8,448` at `T=4`) and falls back to the full-context mask when `n_kv < 3 × capacity`; with `LLAMA_QSA_UNION_APPROX=1` the default is `3072` (`T<=4`) / `3584` (`T=5..8`) |
 | `LLAMA_QSA_UNION_APPROX` | `0` | Set to `1` to restore the capped `0010`–`0020` union (faster at long context, but cells selected only by later verify tokens can be dropped, which can change greedy output) |
