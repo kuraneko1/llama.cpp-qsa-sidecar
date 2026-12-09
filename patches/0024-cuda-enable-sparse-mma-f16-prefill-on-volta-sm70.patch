@@ -1,0 +1,47 @@
+From: kuraneko1 <kuraneko1@users.noreply.github.com>
+Subject: [PATCH 24/24] cuda: enable sparse MMA F16 FlashAttention prefill on Volta (SM70)
+
+On Volta (SM70), flash_attn_ext_f16<256, 256, 8, 8, false, false, true>
+is already compiled and tuned, but ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse
+gated NVIDIA sparse MMA on turing_mma_available(cc) only, and
+ggml_cuda_flash_attn_ext_mma_f16_get_ncols2 chose ncols2=2 for gqa_ratio=6
+on Volta, causing QSA prefill (n_tokens > 8) to fall back to dense O(L^2)
+FlashAttention.
+
+Enable volta_mma_available(cc) in shall_use_sparse and allow Volta to select
+ncols2=8 when sparse MMA applies for (DKQ, DV, 8, 8) with Q->ne[1] > 4.
+
+Verified on Tesla V100-PCIE-32GB (SM70, Qwen3.8-27B Q4_K_M + QSA v2 q8_0,
+q8_0 KV, -b 2048 -ub 1024):
+- pp2048 @ d32768:  715.30 -> 826.60 t/s (+15.6%)
+- pp2048 @ d65536:  537.07 -> 768.75 t/s (+43.1%)
+- pp2048 @ d131072: 705.86 t/s (~2.0x vs dense ~350 t/s)
+- 67,213-token live llama-server needle (DENEB-7193, thinking=low):
+  689.23 -> 804.66 t/s, PASS.
+---
+diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
+--- a/ggml/src/ggml-cuda/fattn.cu
++++ b/ggml/src/ggml-cuda/fattn.cu
+@@ -217,7 +217,7 @@
+     // the dense kernel handles up to 64/ncols2 queries per K/V pass, the single-query gather has to beat that
+     const int64_t n_gather = (ncols1 == 1 ? std::min<int64_t>(Q->ne[1], 64/ncols2) : ncols1) * (int64_t) n_kv_max;
+ 
+-    return ((GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc)) || amd_mfma_available(cc)) && dst->src[5] == nullptr &&
++    return ((GGML_CUDA_CC_IS_NVIDIA(cc) && (turing_mma_available(cc) || volta_mma_available(cc))) || amd_mfma_available(cc)) && dst->src[5] == nullptr &&
+         mask != nullptr && n_kv_max > 0 && max_bias == 0.0f && logit_softcap == 0.0f &&
+         mask->ne[0] == K->ne[1] && mask->ne[1] >= Q->ne[1] && mask->ne[2] == 1 &&
+         K->ne[1] >= std::max<int64_t>(4096, GGML_CUDA_CC_IS_NVIDIA(cc) ? 2*n_gather : 2LL*n_kv_max);
+@@ -304,6 +304,13 @@
+ 
+     // On Volta and RDNA it is preferable to minimize wasted compute vs. duplicate I/O for the mask:
+     if (cc == GGML_CUDA_CC_VOLTA || (amd_wmma_available(cc) && gqa_ratio % 2 == 0)) {
++        // When sparse MMA is available at ncols2=8 (e.g. DKQ=DV=256, gqa_ratio=6 on Volta),
++        // prefer ncols2=8 so prefill runs flash_attn_ext_f16<..., use_sparse=true> instead of dense O(L^2).
++        if (cc == GGML_CUDA_CC_VOLTA && ncols2_max >= 8 && gqa_ratio > 4 && Q->ne[1] > 4 &&
++                ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(int(Q->ne[0]), int(V->ne[0]), 8, 8) &&
++                ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, dst, 8, 8)) {
++            return 8;
++        }
+         int ncols2 = 1;
+         while (gqa_ratio % (2*ncols2) == 0 && ncols2 < ncols2_max) {
+             ncols2 *= 2;
