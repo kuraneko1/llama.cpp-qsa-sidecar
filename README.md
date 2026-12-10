@@ -5,6 +5,8 @@
 
 ![262k Speed & VRAM Overview](assets/dfly2_262k_overview.png)
 
+![Decode Speed Comparison: QSA Baseline vs DFly2 vs DMTP vs Built-in MTP](assets/dfly2_mtp_speed_comparison.png)
+
 ![262k VRAM Overhead Breakdown](assets/vram_4way_262k_horizontal.png)
 
 ![How DFly2 Works](assets/dfly2_architecture.png)
@@ -110,8 +112,20 @@ LLAMA_DFLY2_DMTP=1 ./build/bin/llama-server -m Qwen3.8-27B-UD-Q4_K_M.gguf \
 
 </details>
 
+## Benchmarks: DFly2 vs DMTP vs Built-in MTP
+
+Single V100 32GB — 8k &amp; 27.4k Decode Speed (V100 32GB, `qsa-indexer-v2-q8_0.gguf`, greedy, Patches `0016`–`0019` pre-`0021` lossless union)
+
+| Configuration | Short 8k Avg (`math / code / ja`) | Short Speedup | Long 27.4k (`-c 40960`, `q8_0` KV) | Long Speedup | Needle `AURORA-9421` |
+|---|---:|---:|---:|---:|:---:|
+| QSA baseline | 37.83 t/s (`37.85 / 37.79 / 37.85`) | 1.00× | 33.22 t/s | 1.00× | PASS |
+| QSA + DFly2 `n_max=3` | **57.49 t/s** (`65.70 / 58.91 / 47.86`) | **1.52×** | **48.60 t/s** (`51.71 ms/rnd`, `tau=2.53`) | **1.46×** | PASS |
+| QSA + DFly2 `n_max=6` | **52.14 t/s** (`62.83 / 47.32 / 46.26`) | **1.38×** | **45.40 t/s** (`60.11 ms/rnd`, `tau=2.74`) | **1.37×** | PASS |
+| QSA + DMTP `n_max=3` (`LLAMA_DFLY2_DMTP=1`) | **57.96 t/s** (`66.62 / 57.97 / 49.29`) | **1.53×** | 46.76 t/s (`53.74 ms/rnd`, `tau=2.53`) | 1.41× | PASS |
+| **QSA + Built-in MTP `n_max=3`** | **63.68 t/s** (`71.42 / 64.93 / 54.68`, `44.87 ms/rnd`) | **1.68×** | **58.63 t/s** (`54.30 ms/rnd`, `tau=3.20`) | **1.76×** | PASS |
+
 <details>
-<summary><b>Detailed Benchmarks: 262k VRAM Breakdown, 8k / 27.4k &amp; Patch `0021` A/B</b></summary>
+<summary><b>Detailed Benchmarks: 262k VRAM Breakdown, 262k Sweep &amp; Patch `0021` A/B</b></summary>
 
 ### 262k VRAM Breakdown (`0025` → `0026` → `0027`, Single V100 32GB GPU 0, `-c 262144 -b 2048 -ub 1024 -ctk q8_0 -ctv q8_0 -fa on -np 1`)
 
@@ -141,16 +155,6 @@ LLAMA_DFLY2_DMTP=1 ./build/bin/llama-server -m Qwen3.8-27B-UD-Q4_K_M.gguf \
 | 192k (`196,439`) | 726.02 t/s | 759.15 t/s | **794.42 t/s** | 47.72 t/s | 28,914 / 3,581 MiB | PASS (`SIRIUS-8065`) |
 | 256k (`255,832`) | 705.97 t/s | 755.60 t/s | **771.53 t/s** | 49.84 t/s | **28,928 / 3,567 MiB** | PASS (`POLARIS-3947`) |
 | **32k → 256k Decay** | `-16.3%` | `-14.2%` | **`-10.7%`** | — | Flat (`+54 MiB` across 224k) | **4/4 PASS** |
-
-### 8k &amp; 27.4k Benchmarks (V100 32GB, `qsa-indexer-v2-q8_0.gguf`, greedy, Patches `0016`–`0019` pre-`0021` lossless union)
-
-| Configuration | Short 8k Avg (`math / code / ja`) | Short Speedup | Long 27.4k (`-c 40960`, `q8_0` KV) | Long Speedup | Needle `AURORA-9421` |
-|---|---:|---:|---:|---:|:---:|
-| QSA baseline | 37.83 t/s (`37.85 / 37.79 / 37.85`) | 1.00× | 33.22 t/s | 1.00× | PASS |
-| QSA + DFly2 `n_max=3` | **57.49 t/s** (`65.70 / 58.91 / 47.86`) | **1.52×** | **48.60 t/s** (`51.71 ms/rnd`, `tau=2.53`) | **1.46×** | PASS |
-| QSA + DFly2 `n_max=6` | **52.14 t/s** (`62.83 / 47.32 / 46.26`) | **1.38×** | **45.40 t/s** (`60.11 ms/rnd`, `tau=2.74`) | **1.37×** | PASS |
-| QSA + DMTP `n_max=3` (`LLAMA_DFLY2_DMTP=1`) | **57.96 t/s** (`66.62 / 57.97 / 49.29`) | **1.53×** | 46.76 t/s (`53.74 ms/rnd`, `tau=2.53`) | 1.41× | PASS |
-| **QSA + Built-in MTP `n_max=3`** | **63.68 t/s** (`71.42 / 64.93 / 54.68`, `44.87 ms/rnd`) | **1.68×** | **58.63 t/s** (`54.30 ms/rnd`, `tau=3.20`) | **1.76×** | PASS |
 
 ### Patch `0021` A/B (V100 GPU1 ECC-on, `0020` → `0021`, Lossless Verify Union)
 
